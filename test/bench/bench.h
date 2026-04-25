@@ -119,6 +119,7 @@ static Galois16Methods gf16_method_from_string(const std::string& val) {
 	if(val == "clmul-sha3") return GF16_CLMUL_SHA3;
 	if(val == "clmul-sve2") return GF16_CLMUL_SVE2;
 	if(val == "clmul-rvv") return GF16_CLMUL_RVV;
+	if(val == "xorjit-neon") return GF16_XOR_JIT_NEON;
 	if(val == "auto") return GF16_AUTO;
 	show_help(); // error
 	return GF16_AUTO; // prevent compiler complaint

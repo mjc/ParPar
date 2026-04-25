@@ -65,3 +65,26 @@ uint16_t gf16_xor16_replace_word(void* data, size_t index, uint16_t newValue);
 uint16_t gf16_xor32_replace_word(void* data, size_t index, uint16_t newValue);
 uint16_t gf16_xor64_replace_word(void* data, size_t index, uint16_t newValue);
 #endif
+
+// AArch64 XOR-JIT
+void* gf16_xor_jit_init_neon();
+void* gf16_xor_jit_init_mut_arm64();
+void gf16_xor_jit_uninit_arm64(void* scratch);
+void gf16_xor_prepare_packed_cksum_arm64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t srcLen, size_t sliceLen, unsigned inputPackSize, unsigned inputNum, size_t chunkLen);
+void gf16_xor_prepare_partial_packsum_arm64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t srcLen, size_t sliceLen, unsigned inputPackSize, unsigned inputNum, size_t chunkLen, size_t partOffset, size_t partLen);
+int gf16_xor_finish_packed_cksum_arm64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t sliceLen, unsigned numOutputs, unsigned outputNum, size_t chunkLen);
+int gf16_xor_finish_partial_packsum_arm64(void *HEDLEY_RESTRICT dst, void *HEDLEY_RESTRICT src, size_t sliceLen, unsigned numOutputs, unsigned outputNum, size_t chunkLen, size_t partOffset, size_t partLen);
+void gf16_xor_jit_muladd_arm64(const void* scratch, void* dst, const void* src, size_t len, uint16_t coeff, void* mut);
+void gf16_xor_jit_blkmac_packed_arm64(const void* scratch, unsigned packedRegions, unsigned regions, unsigned dstRegions, void* dst, const void* src, size_t len, const uint16_t* coeff, void* mut);
+#ifdef PARPAR_INCLUDE_BASIC_OPS
+void gf16_xor_prepare_packed_arm64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t srcLen, size_t sliceLen, unsigned inputPackSize, unsigned inputNum, size_t chunkLen);
+void gf16_xor_finish_packed_arm64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t sliceLen, unsigned numOutputs, unsigned outputNum, size_t chunkLen);
+#endif
+#ifdef PARPAR_INVERT_SUPPORT
+void gf16_xor_prepare_arm64(void* dst, const void* src, size_t srcLen);
+void gf16_xor_finish_arm64(void *HEDLEY_RESTRICT dst, size_t len);
+uint16_t gf16_xor16_replace_word_arm64(void* data, size_t index, uint16_t newValue);
+void gf16_xor_jit_mul_arm64(const void *HEDLEY_RESTRICT scratch, void* dst, const void* src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch);
+void gf16_xor_jit_muladd_multi_arm64(const void* scratch, unsigned regions, size_t offset, void* dst, const void* const* src, size_t len, const uint16_t* coeff, void* mut);
+void gf16_xor_jit_muladd_multi_stridepf_arm64(const void* scratch, unsigned regions, size_t stride, void* dst, const void* src, size_t len, const uint16_t* coeff, void* mut, const void* prefetch);
+#endif

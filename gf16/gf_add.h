@@ -47,6 +47,9 @@ FUNCS(v2i3_avx2);
 FUNCS(v1i6_avx512);
 FUNCS(shuffle_neon);
 FUNCS(clmul_neon);
+#ifndef PARPAR_SLIM_GF16
+FUNCS(v16i12_neon);
+#endif
 FUNCS(sve);
 FUNCS(v1i6_sve2);
 FUNCS(v2i3_sve2);

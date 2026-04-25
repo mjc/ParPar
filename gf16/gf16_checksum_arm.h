@@ -87,6 +87,8 @@ static HEDLEY_ALWAYS_INLINE void gf16_checksum_prepare_neon(void *HEDLEY_RESTRIC
 		_X(32);
 	} else if(blockLen == 64) {
 		_X(64);
+	} else if(blockLen == 256) {
+		_X(256);
 	} else {
 		assert(blockLen == 0);
 	}
