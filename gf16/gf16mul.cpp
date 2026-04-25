@@ -206,12 +206,20 @@ struct GF16CpuCap {
 };
 #endif
 #ifdef PLATFORM_ARM
+# ifdef __aarch64__
+static bool gf16_arm64_can_mem_wx() {
+	static const bool cached = (gf16_xor_arm64_jit_probe() != 0);
+	return cached;
+}
+# endif
 struct GF16CpuCap {
 	bool hasNEON;
 	bool hasSHA3;
 	bool hasSVE;
 	bool hasSVE2;
-	GF16CpuCap(bool detect) : hasNEON(true), hasSHA3(true), hasSVE(true), hasSVE2(true) {
+	bool canMemWX;
+	GF16CpuCap(bool detect, bool checkJit = false) : hasNEON(true), hasSHA3(true), hasSVE(true), hasSVE2(true), canMemWX(true) {
+		UNUSED(checkJit);
 		if(!detect) return;
 		hasNEON = CPU_HAS_NEON;
 		hasSHA3 = CPU_HAS_NEON_SHA3;
@@ -224,6 +232,10 @@ struct GF16CpuCap {
 				hasSVE2 = false;
 			}
 		}
+# ifdef __aarch64__
+		if(checkJit)
+			canMemWX = gf16_arm64_can_mem_wx();
+# endif
 	}
 };
 #endif
@@ -438,6 +450,14 @@ Galois16MethodInfo Galois16Mul::info(Galois16Methods _method) {
 			_info.stride = _info.alignment*16;
 		} break;
 		
+		case GF16_XOR_JIT_NEON:
+		case GF16_XOR_JIT_SHA3:
+			_info.alignment = 32;
+			_info.stride = 256;
+			_info.cksumSize = 16;
+			_info.idealInputMultiple = 12;
+		break;
+
 		case GF16_LOOKUP_SSE2:
 			_info.alignment = 16;
 			_info.stride = 16;
@@ -473,6 +493,10 @@ Galois16MethodInfo Galois16Mul::info(Galois16Methods _method) {
 		break;
 		case GF16_XOR_JIT_AVX512:
 			_info.idealChunkSize = 48*1024; // peak on Skylake-X
+		break;
+		case GF16_XOR_JIT_NEON:
+		case GF16_XOR_JIT_SHA3:
+			_info.idealChunkSize = 32*1024;
 		break;
 		case GF16_LOOKUP:
 		case GF16_LOOKUP_SSE2:
@@ -1345,6 +1369,47 @@ void Galois16Mul::setupMethod(Galois16Methods _method) {
 #endif
 		} break;
 		
+		case GF16_XOR_JIT_NEON:
+		case GF16_XOR_JIT_SHA3: {
+#if defined(PLATFORM_ARM) && defined(__aarch64__)
+			const GF16CpuCap caps(true, true);
+			if(method == GF16_XOR_JIT_SHA3) {
+				METHOD_REQUIRES(gf16_xor_available_sha3 && gf16_available_neon, caps.hasNEON && caps.hasSHA3 && caps.canMemWX)
+				SET_FOR_INVERT(_mul, gf16_xor_jit_mul_sha3);
+				_mul_add = &gf16_xor_jit_muladd_sha3;
+				SET_FOR_INVERT(_mul_add_multi, gf16_xor_jit_muladd_multi_sha3);
+				SET_FOR_INVERT(_mul_add_multi_stridepf, gf16_xor_jit_muladd_multi_stridepf_sha3);
+				_blkmac_packed = &gf16_xor_jit_blkmac_packed_sha3;
+			} else {
+				METHOD_REQUIRES(gf16_xor_available_neon && gf16_available_neon, caps.hasNEON && caps.canMemWX)
+				SET_FOR_INVERT(_mul, gf16_xor_jit_mul_neon);
+				_mul_add = &gf16_xor_jit_muladd_neon;
+				SET_FOR_INVERT(_mul_add_multi, gf16_xor_jit_muladd_multi_neon);
+				SET_FOR_INVERT(_mul_add_multi_stridepf, gf16_xor_jit_muladd_multi_stridepf_neon);
+				_blkmac_packed = &gf16_xor_jit_blkmac_packed_neon;
+			}
+			scratch = gf16_xor_jit_init_neon(GF16_POLYNOMIAL, GF16_XOR_JIT_STRAT_NONE);
+			METHOD_REQUIRES(1, scratch)
+			SET_BASIC_OP(add_multi, gf_add_multi_neon);
+			SET_BASIC_OP(add_multi_packed, gf_add_multi_packed_v16i12_neon);
+			add_multi_packpf = &gf_add_multi_packpf_v16i12_neon;
+			SET_FOR_INVERT(prepare, gf16_xor_prepare_neon);
+			SET_BASIC_OP(prepare_packed, gf16_xor_prepare_packed_neon);
+			prepare_packed_cksum = &gf16_xor_prepare_packed_cksum_neon;
+			prepare_partial_packsum = &gf16_xor_prepare_partial_packsum_neon;
+			SET_FOR_INVERT(finish, gf16_xor_finish_neon);
+			SET_BASIC_OP(finish_packed, gf16_xor_finish_packed_neon);
+			finish_packed_cksum = &gf16_xor_finish_packed_cksum_neon;
+			finish_partial_packsum = &gf16_xor_finish_partial_packsum_neon;
+			SET_FOR_OPENCL(copy_cksum, gf16_cksum_copy_neon);
+			SET_FOR_OPENCL(copy_cksum_check, gf16_cksum_copy_check_neon);
+			SET_FOR_OPENCL(finish_grp2_cksum, gf16_grp2_finish_neon);
+			SET_FOR_INVERT(replace_word, gf16_xor16_replace_word_neon);
+#else
+			METHOD_REQUIRES(1, 0)
+#endif
+		} break;
+
 		case GF16_LOOKUP_SSE2:
 			SET_FOR_INVERT(_mul, gf16_lookup_mul_sse2);
 			_mul_add = &gf16_lookup_muladd_sse2;
@@ -1490,7 +1555,9 @@ void* Galois16Mul::mutScratch_alloc() const {
 			return gf16_xor_jit_init_mut_avx2();
 		case GF16_XOR_JIT_AVX512:
 			return gf16_xor_jit_init_mut_avx512();
-		break;
+		case GF16_XOR_JIT_NEON:
+		case GF16_XOR_JIT_SHA3:
+			return gf16_xor_jit_init_mut_neon();
 		default:
 			return NULL;
 	}
@@ -1501,6 +1568,10 @@ void Galois16Mul::mutScratch_free(void* mutScratch) const {
 		case GF16_XOR_JIT_AVX2:
 		case GF16_XOR_JIT_AVX512:
 			gf16_xor_jit_uninit(mutScratch);
+		break;
+		case GF16_XOR_JIT_NEON:
+		case GF16_XOR_JIT_SHA3:
+			gf16_xor_jit_uninit_neon(mutScratch);
 		break;
 		default: break;
 	}
@@ -1674,7 +1745,7 @@ std::vector<Galois16Methods> Galois16Mul::availableMethods(bool checkCpuid) {
 	}
 #endif
 #ifdef PLATFORM_ARM
-	const GF16CpuCap caps(checkCpuid);
+	const GF16CpuCap caps(checkCpuid, true);
 	if(gf16_available_neon && caps.hasNEON) {
 		#if !defined(PARPAR_SLIM_GF16)
 		ret.push_back(GF16_SHUFFLE_NEON);
@@ -1684,6 +1755,14 @@ std::vector<Galois16Methods> Galois16Mul::availableMethods(bool checkCpuid) {
 	if(gf16_available_neon_sha3 && caps.hasSHA3) {
 		ret.push_back(GF16_CLMUL_SHA3);
 	}
+	#if defined(__aarch64__) && !defined(PARPAR_SLIM_GF16)
+	if(caps.canMemWX && gf16_available_neon && caps.hasNEON) {
+		if(gf16_xor_available_neon)
+			ret.push_back(GF16_XOR_JIT_NEON);
+		if(gf16_xor_available_sha3 && caps.hasSHA3)
+			ret.push_back(GF16_XOR_JIT_SHA3);
+	}
+	#endif
 	if(gf16_available_sve && caps.hasSVE)
 		ret.push_back(GF16_SHUFFLE_128_SVE);
 	if(gf16_available_sve2 && caps.hasSVE2) {

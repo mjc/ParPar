@@ -792,6 +792,8 @@
       "sources": [
         "gf16/gf16_shuffle_neon.cpp",
         "gf16/gf16_clmul_neon.cpp",
+        "gf16/gf16_xor_neon.cpp",
+        "gf16/gf16_xor_sha3.cpp",
         "gf16/gf_add_neon.cpp",
         "gf16/gf16_cksum_neon.cpp"
       ],

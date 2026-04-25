@@ -45,6 +45,42 @@ void gf16_xor_jit_blkmac_packed_avx512(const void *HEDLEY_RESTRICT scratch, unsi
 
 void gf16_xor_jit_uninit(void* scratch);
 
+// AArch64 NEON / SHA3 XOR-JIT
+int gf16_xor_arm64_jit_probe(void);
+void* gf16_xor_jit_init_neon(int polynomial, int jitOptStrat);
+void* gf16_xor_jit_init_mut_neon();
+void gf16_xor_jit_uninit_neon(void* scratch);
+void gf16_xor_prepare_packed_cksum_neon(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t srcLen, size_t sliceLen, unsigned inputPackSize, unsigned inputNum, size_t chunkLen);
+void gf16_xor_prepare_partial_packsum_neon(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t srcLen, size_t sliceLen, unsigned inputPackSize, unsigned inputNum, size_t chunkLen, size_t partOffset, size_t partLen);
+int gf16_xor_finish_packed_cksum_neon(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t sliceLen, unsigned numOutputs, unsigned outputNum, size_t chunkLen);
+int gf16_xor_finish_partial_packsum_neon(void *HEDLEY_RESTRICT dst, void *HEDLEY_RESTRICT src, size_t sliceLen, unsigned numOutputs, unsigned outputNum, size_t chunkLen, size_t partOffset, size_t partLen);
+#ifdef PARPAR_INCLUDE_BASIC_OPS
+void gf16_xor_prepare_packed_neon(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t srcLen, size_t sliceLen, unsigned inputPackSize, unsigned inputNum, size_t chunkLen);
+void gf16_xor_finish_packed_neon(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t sliceLen, unsigned numOutputs, unsigned outputNum, size_t chunkLen);
+#endif
+#ifdef PARPAR_INVERT_SUPPORT
+void gf16_xor_prepare_neon(void* dst, const void* src, size_t srcLen);
+void gf16_xor_finish_neon(void *HEDLEY_RESTRICT dst, size_t len);
+uint16_t gf16_xor16_replace_word_neon(void* data, size_t index, uint16_t newValue);
+#endif
+
+#define ARM64_FUNCS(v) \
+	extern int gf16_xor_available_##v; \
+	void gf16_xor_jit_muladd_##v(const void *HEDLEY_RESTRICT scratch, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch); \
+	void gf16_xor_jit_blkmac_packed_##v(const void *HEDLEY_RESTRICT scratch, unsigned packRegions, unsigned regions, unsigned dstRegions, void *HEDLEY_RESTRICT dst, const void* HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch)
+ARM64_FUNCS(neon);
+ARM64_FUNCS(sha3);
+#undef ARM64_FUNCS
+#ifdef PARPAR_INVERT_SUPPORT
+#define ARM64_INV_FUNCS(v) \
+	void gf16_xor_jit_mul_##v(const void *HEDLEY_RESTRICT scratch, void* dst, const void* src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch); \
+	void gf16_xor_jit_muladd_multi_##v(const void *HEDLEY_RESTRICT scratch, unsigned regions, size_t offset, void *HEDLEY_RESTRICT dst, const void* const*HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch); \
+	void gf16_xor_jit_muladd_multi_stridepf_##v(const void *HEDLEY_RESTRICT scratch, unsigned regions, size_t srcStride, void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t len, const uint16_t *HEDLEY_RESTRICT coefficients, void *HEDLEY_RESTRICT mutScratch, const void* prefetch)
+ARM64_INV_FUNCS(neon);
+ARM64_INV_FUNCS(sha3);
+#undef ARM64_INV_FUNCS
+#endif
+
 // non-JIT version
 void* gf16_xor_init_sse2(int polynomial);
 #ifdef PARPAR_INVERT_SUPPORT

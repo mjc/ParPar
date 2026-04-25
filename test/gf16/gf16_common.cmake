@@ -63,6 +63,8 @@ set(GF16_CPP_SOURCES
 	${GF16_DIR}/gf16_shuffle512_sve2.cpp
 	${GF16_DIR}/gf16_xor_avx2.cpp
 	${GF16_DIR}/gf16_xor_avx512.cpp
+	${GF16_DIR}/gf16_xor_neon.cpp
+	${GF16_DIR}/gf16_xor_sha3.cpp
 	${GF16_DIR}/gf16_xor_sse2.cpp
 	${GF16_DIR}/gfmat_coeff.cpp
 	
