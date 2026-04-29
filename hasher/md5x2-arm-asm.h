@@ -10,9 +10,35 @@
 // parent function which inlines this, may need to be marked as targeting ARM
 #if !defined(__aarch64__) && (!defined(__clang__) || (defined(__ARM_ARCH_ISA_THUMB) && __ARM_ARCH_ISA_THUMB < 2))
 // GCC refuses to allow >9 registers in Thumb mode; Clang has no qualms, as long as it's Thumb2
-# define _MD5x2_UPDATEFN_ATTRIB  __attribute__((target("arm")))
+# ifndef _MD5x2_UPDATEFN_ATTRIB
+#  define _MD5x2_UPDATEFN_ATTRIB  __attribute__((target("arm")))
+# endif
 #endif
-static HEDLEY_ALWAYS_INLINE void md5_process_block_x2_scalar(uint32_t* state, const uint8_t* const* HEDLEY_RESTRICT data, size_t offset) {
+#ifdef MD5X2_ARM_ASM_FN
+# define _MD5X2_ARM_ASM_FN MD5X2_ARM_ASM_FN
+#else
+# define _MD5X2_ARM_ASM_FN md5_process_block_x2_scalar
+#endif
+#if defined(MD5X2_FUSED_CRC) && MD5X2_FUSED_CRC && defined(__aarch64__)
+# if __BYTE_ORDER__ != __ORDER_BIG_ENDIAN__
+#  define MD5X2_FUSED_CRC64 1
+#  define MD5X2_CRC_DECL uint32_t crc = *crcState; uint64_t tmp3;
+#  define MD5X2_CRC_OUT , [CRC]"+&r"(crc), [TMP3]"=&r"(tmp3)
+#  define MD5X2_CRC_UPDATE
+# else
+#  define MD5X2_CRC_DECL uint32_t crc = *crcState;
+#  define MD5X2_CRC_OUT , [CRC]"+&r"(crc)
+#  define MD5X2_CRC_UPDATE "crc32w %w[CRC], %w[CRC], " REG(TMP1) "\n"
+# endif
+# define MD5X2_CRC_STORE *crcState = crc;
+static HEDLEY_ALWAYS_INLINE void _MD5X2_ARM_ASM_FN(uint32_t* state, const uint8_t* const* HEDLEY_RESTRICT data, size_t offset, uint32_t* crcState) {
+#else
+# define MD5X2_CRC_DECL
+# define MD5X2_CRC_OUT
+# define MD5X2_CRC_UPDATE
+# define MD5X2_CRC_STORE
+static HEDLEY_ALWAYS_INLINE void _MD5X2_ARM_ASM_FN(uint32_t* state, const uint8_t* const* HEDLEY_RESTRICT data, size_t offset) {
+#endif
 	UNUSED(offset);
 	const uint8_t* in0 = data[0];
 	const uint8_t* in1 = data[1];
@@ -26,6 +52,7 @@ static HEDLEY_ALWAYS_INLINE void md5_process_block_x2_scalar(uint32_t* state, co
 	uint32_t D2 = state[7];
 	
 	uint32_t tmp1, tmp2;
+	MD5X2_CRC_DECL
 	
 #ifdef __aarch64__
 # define SETI_L(dst, x) "mov %w[" dst "], #" STR(x) "\n"
@@ -55,6 +82,9 @@ static HEDLEY_ALWAYS_INLINE void md5_process_block_x2_scalar(uint32_t* state, co
 # define LD2(NEXT_IN1, NEXT_IN2) \
 	"ldr " REG(TMP1) ", " NEXT_IN1 "\n" \
 	"ldr " REG(TMP2) ", " NEXT_IN2 "\n"
+# define LD2_CRC(NEXT_IN1, NEXT_IN2) \
+	LD2(NEXT_IN1, NEXT_IN2) \
+	MD5X2_CRC_UPDATE
 #else
 // REV requires ARMv6
 # define LD2(NEXT_IN1, NEXT_IN2) \
@@ -62,9 +92,12 @@ static HEDLEY_ALWAYS_INLINE void md5_process_block_x2_scalar(uint32_t* state, co
 	"ldr " REG(TMP2) ", " NEXT_IN2 "\n" \
 	"rev " REG(TMP1) ", " REG(TMP1) "\n" \
 	"rev " REG(TMP2) ", " REG(TMP2) "\n"
+# define LD2_CRC(NEXT_IN1, NEXT_IN2) \
+	LD2(NEXT_IN1, NEXT_IN2) \
+	MD5X2_CRC_UPDATE
 #endif
 
-#define ROUND_F(A1, B1, C1, D1, A2, B2, C2, D2, NEXT_IN1, NEXT_IN2, KL, KH, R) \
+#define ROUND_F_EX(A1, B1, C1, D1, A2, B2, C2, D2, NEXT_IN1, NEXT_IN2, KL, KH, R, LDOP) \
 	"add " REG(A1) ", " REG(A1) ", " REG(TMP1) "\n" \
 	SETI_L("TMP1", KL) \
 	"add " REG(A2) ", " REG(A2) ", " REG(TMP2) "\n" \
@@ -79,8 +112,12 @@ static HEDLEY_ALWAYS_INLINE void md5_process_block_x2_scalar(uint32_t* state, co
 	"eor " REG(TMP1) ", " REG(TMP1) ", " REG(D1) "\n" \
 	"add " REG(A2) ", " REG(A2) ", " REG(TMP2) "\n" \
 	"add " REG(A1) ", " REG(A1) ", " REG(TMP1) "\n" \
-	LD2(NEXT_IN1, NEXT_IN2) \
+	LDOP(NEXT_IN1, NEXT_IN2) \
 	ROR_ADD(A1, B1, A2, B2, R)
+#define ROUND_F(A1, B1, C1, D1, A2, B2, C2, D2, NEXT_IN1, NEXT_IN2, KL, KH, R) \
+	ROUND_F_EX(A1, B1, C1, D1, A2, B2, C2, D2, NEXT_IN1, NEXT_IN2, KL, KH, R, LD2)
+#define ROUND_F_CRC(A1, B1, C1, D1, A2, B2, C2, D2, NEXT_IN1, NEXT_IN2, KL, KH, R) \
+	ROUND_F_EX(A1, B1, C1, D1, A2, B2, C2, D2, NEXT_IN1, NEXT_IN2, KL, KH, R, LD2_CRC)
 #define ROUND_H(A1, B1, C1, D1, A2, B2, C2, D2, NEXT_IN1, NEXT_IN2, KL, KH, R) \
 	"add " REG(A1) ", " REG(A1) ", " REG(TMP1) "\n" \
 	SETI_L("TMP1", KL) \
@@ -144,11 +181,83 @@ static HEDLEY_ALWAYS_INLINE void md5_process_block_x2_scalar(uint32_t* state, co
 	LD2(NEXT_IN1, NEXT_IN2) \
 	ROR_ADD(A1, B1, A2, B2, R)
 
-#define RF4(i0, i1, i2, i3, k0l, k0h, k1l, k1h, k2l, k2h, k3l, k3h) \
-	ROUND_F(A1, B1, C1, D1, A2, B2, C2, D2, "[%[i0], #" STR(i0) "]", "[%[i1], #" STR(i0) "]", k0l, k0h, 25) \
-	ROUND_F(D1, A1, B1, C1, D2, A2, B2, C2, "[%[i0], #" STR(i1) "]", "[%[i1], #" STR(i1) "]", k1l, k1h, 20) \
-	ROUND_F(C1, D1, A1, B1, C2, D2, A2, B2, "[%[i0], #" STR(i2) "]", "[%[i1], #" STR(i2) "]", k2l, k2h, 15) \
+#ifdef MD5X2_FUSED_CRC64
+# define ROUND_F_CRC_EVEN(A1, B1, C1, D1, A2, B2, C2, D2, NEXT_IN2, KL, KH, R) \
+	"add " REG(A1) ", " REG(A1) ", %w[TMP3]\n" \
+	SETI_L("TMP1", KL) \
+	"add " REG(A2) ", " REG(A2) ", " REG(TMP2) "\n" \
+	SETI_H("TMP1", KH) \
+	"crc32x %w[CRC], %w[CRC], %x[TMP3]\n" \
+	"eor " REG(TMP2) ", " REG(C2) ", " REG(D2) "\n" \
+	"lsr %x[TMP3], %x[TMP3], #32\n" \
+	"add " REG(A1) ", " REG(A1) ", " REG(TMP1) "\n" \
+	"add " REG(A2) ", " REG(A2) ", " REG(TMP1) "\n" \
+	"eor " REG(TMP1) ", " REG(C1) ", " REG(D1) "\n" \
+	"and " REG(TMP2) ", " REG(TMP2) ", " REG(B2) "\n" \
+	"and " REG(TMP1) ", " REG(TMP1) ", " REG(B1) "\n" \
+	"eor " REG(TMP2) ", " REG(TMP2) ", " REG(D2) "\n" \
+	"eor " REG(TMP1) ", " REG(TMP1) ", " REG(D1) "\n" \
+	"add " REG(A2) ", " REG(A2) ", " REG(TMP2) "\n" \
+	"add " REG(A1) ", " REG(A1) ", " REG(TMP1) "\n" \
+	"ldr " REG(TMP2) ", " NEXT_IN2 "\n" \
+	ROR_ADD(A1, B1, A2, B2, R)
+# define ROUND_F_CRC_ODD(A1, B1, C1, D1, A2, B2, C2, D2, NEXT_IN1, NEXT_IN2, KL, KH, R) \
+	"add " REG(A1) ", " REG(A1) ", %w[TMP3]\n" \
+	SETI_L("TMP1", KL) \
+	"add " REG(A2) ", " REG(A2) ", " REG(TMP2) "\n" \
+	SETI_H("TMP1", KH) \
+	"eor " REG(TMP2) ", " REG(C2) ", " REG(D2) "\n" \
+	"add " REG(A1) ", " REG(A1) ", " REG(TMP1) "\n" \
+	"add " REG(A2) ", " REG(A2) ", " REG(TMP1) "\n" \
+	"eor " REG(TMP1) ", " REG(C1) ", " REG(D1) "\n" \
+	"and " REG(TMP2) ", " REG(TMP2) ", " REG(B2) "\n" \
+	"and " REG(TMP1) ", " REG(TMP1) ", " REG(B1) "\n" \
+	"eor " REG(TMP2) ", " REG(TMP2) ", " REG(D2) "\n" \
+	"eor " REG(TMP1) ", " REG(TMP1) ", " REG(D1) "\n" \
+	"add " REG(A2) ", " REG(A2) ", " REG(TMP2) "\n" \
+	"add " REG(A1) ", " REG(A1) ", " REG(TMP1) "\n" \
+	"ldr %x[TMP3], " NEXT_IN1 "\n" \
+	"ldr " REG(TMP2) ", " NEXT_IN2 "\n" \
+	ROR_ADD(A1, B1, A2, B2, R)
+# define ROUND_F_CRC_ODD_LAST(A1, B1, C1, D1, A2, B2, C2, D2, NEXT_IN1, NEXT_IN2, KL, KH, R) \
+	"add " REG(A1) ", " REG(A1) ", %w[TMP3]\n" \
+	SETI_L("TMP1", KL) \
+	"add " REG(A2) ", " REG(A2) ", " REG(TMP2) "\n" \
+	SETI_H("TMP1", KH) \
+	"eor " REG(TMP2) ", " REG(C2) ", " REG(D2) "\n" \
+	"add " REG(A1) ", " REG(A1) ", " REG(TMP1) "\n" \
+	"add " REG(A2) ", " REG(A2) ", " REG(TMP1) "\n" \
+	"eor " REG(TMP1) ", " REG(C1) ", " REG(D1) "\n" \
+	"and " REG(TMP2) ", " REG(TMP2) ", " REG(B2) "\n" \
+	"and " REG(TMP1) ", " REG(TMP1) ", " REG(B1) "\n" \
+	"eor " REG(TMP2) ", " REG(TMP2) ", " REG(D2) "\n" \
+	"eor " REG(TMP1) ", " REG(TMP1) ", " REG(D1) "\n" \
+	"add " REG(A2) ", " REG(A2) ", " REG(TMP2) "\n" \
+	"add " REG(A1) ", " REG(A1) ", " REG(TMP1) "\n" \
+	LD2(NEXT_IN1, NEXT_IN2) \
+	ROR_ADD(A1, B1, A2, B2, R)
+# define RF4(i0, i1, i2, i3, k0l, k0h, k1l, k1h, k2l, k2h, k3l, k3h) \
+	ROUND_F_CRC_EVEN(A1, B1, C1, D1, A2, B2, C2, D2, "[%[i1], #" STR(i0) "]", k0l, k0h, 25) \
+	ROUND_F_CRC_ODD(D1, A1, B1, C1, D2, A2, B2, C2, "[%[i0], #" STR(i1) "]", "[%[i1], #" STR(i1) "]", k1l, k1h, 20) \
+	ROUND_F_CRC_EVEN(C1, D1, A1, B1, C2, D2, A2, B2, "[%[i1], #" STR(i2) "]", k2l, k2h, 15) \
+	ROUND_F_CRC_ODD(B1, C1, D1, A1, B2, C2, D2, A2, "[%[i0], #" STR(i3) "]", "[%[i1], #" STR(i3) "]", k3l, k3h, 10)
+# define RF4_LAST(i0, i1, i2, i3, k0l, k0h, k1l, k1h, k2l, k2h, k3l, k3h) \
+	ROUND_F_CRC_EVEN(A1, B1, C1, D1, A2, B2, C2, D2, "[%[i1], #" STR(i0) "]", k0l, k0h, 25) \
+	ROUND_F_CRC_ODD(D1, A1, B1, C1, D2, A2, B2, C2, "[%[i0], #" STR(i1) "]", "[%[i1], #" STR(i1) "]", k1l, k1h, 20) \
+	ROUND_F_CRC_EVEN(C1, D1, A1, B1, C2, D2, A2, B2, "[%[i1], #" STR(i2) "]", k2l, k2h, 15) \
+	ROUND_F_CRC_ODD_LAST(B1, C1, D1, A1, B2, C2, D2, A2, "[%[i0], #" STR(i3) "]", "[%[i1], #" STR(i3) "]", k3l, k3h, 10)
+#else
+# define RF4(i0, i1, i2, i3, k0l, k0h, k1l, k1h, k2l, k2h, k3l, k3h) \
+	ROUND_F_CRC(A1, B1, C1, D1, A2, B2, C2, D2, "[%[i0], #" STR(i0) "]", "[%[i1], #" STR(i0) "]", k0l, k0h, 25) \
+	ROUND_F_CRC(D1, A1, B1, C1, D2, A2, B2, C2, "[%[i0], #" STR(i1) "]", "[%[i1], #" STR(i1) "]", k1l, k1h, 20) \
+	ROUND_F_CRC(C1, D1, A1, B1, C2, D2, A2, B2, "[%[i0], #" STR(i2) "]", "[%[i1], #" STR(i2) "]", k2l, k2h, 15) \
+	ROUND_F_CRC(B1, C1, D1, A1, B2, C2, D2, A2, "[%[i0], #" STR(i3) "]", "[%[i1], #" STR(i3) "]", k3l, k3h, 10)
+# define RF4_LAST(i0, i1, i2, i3, k0l, k0h, k1l, k1h, k2l, k2h, k3l, k3h) \
+	ROUND_F_CRC(A1, B1, C1, D1, A2, B2, C2, D2, "[%[i0], #" STR(i0) "]", "[%[i1], #" STR(i0) "]", k0l, k0h, 25) \
+	ROUND_F_CRC(D1, A1, B1, C1, D2, A2, B2, C2, "[%[i0], #" STR(i1) "]", "[%[i1], #" STR(i1) "]", k1l, k1h, 20) \
+	ROUND_F_CRC(C1, D1, A1, B1, C2, D2, A2, B2, "[%[i0], #" STR(i2) "]", "[%[i1], #" STR(i2) "]", k2l, k2h, 15) \
 	ROUND_F(B1, C1, D1, A1, B2, C2, D2, A2, "[%[i0], #" STR(i3) "]", "[%[i1], #" STR(i3) "]", k3l, k3h, 10)
+#endif
 	
 #define RG4(i0, i1, i2, i3, k0l, k0h, k1l, k1h, k2l, k2h, k3l, k3h) \
 	ROUND_G(A1, B1, C1, D1, A2, B2, C2, D2, "[%[i0], #" STR(i0) "]", "[%[i1], #" STR(i0) "]", k0l, k0h, 27) \
@@ -169,16 +278,21 @@ static HEDLEY_ALWAYS_INLINE void md5_process_block_x2_scalar(uint32_t* state, co
 	ROUND_I(B1, C1, D1, A1, B2, C2, D2, A2, "[%[i0], #" STR(i3) "]", "[%[i1], #" STR(i3) "]", k3l, k3h, 11)
 	
 	__asm__(
+#ifdef MD5X2_FUSED_CRC64
+		"ldr %x[TMP3], [%[i0]]\n"
+#else
 		"ldr " REG(TMP1) ", [%[i0]]\n"
+#endif
 		"ldr " REG(TMP2) ", [%[i1]]\n"
 #if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
 		"rev " REG(TMP1) ", " REG(TMP1) "\n"
 		"rev " REG(TMP2) ", " REG(TMP2) "\n"
 #endif
+		MD5X2_CRC_UPDATE
 		RF4( 4,  8, 12, 16,  0xa478, 0xd76a, 0xb756, 0xe8c7, 0x70db, 0x2420, 0xceee, 0xc1bd)
 		RF4(20, 24, 28, 32,  0x0faf, 0xf57c, 0xc62a, 0x4787, 0x4613, 0xa830, 0x9501, 0xfd46)
 		RF4(36, 40, 44, 48,  0x98d8, 0x6980, 0xf7af, 0x8b44, 0x5bb1, 0xffff, 0xd7be, 0x895c)
-		RF4(52, 56, 60,  4,  0x1122, 0x6b90, 0x7193, 0xfd98, 0x438e, 0xa679, 0x0821, 0x49b4)
+		RF4_LAST(52, 56, 60,  4,  0x1122, 0x6b90, 0x7193, 0xfd98, 0x438e, 0xa679, 0x0821, 0x49b4)
 		
 		RG4(24, 44,  0, 20,  0x2562, 0xf61e, 0xb340, 0xc040, 0x5a51, 0x265e, 0xc7aa, 0xe9b6)
 		RG4(40, 60, 16, 36,  0x105d, 0xd62f, 0x1453, 0x0244, 0xe681, 0xd8a1, 0xfbc8, 0xe7d3)
@@ -200,7 +314,7 @@ static HEDLEY_ALWAYS_INLINE void md5_process_block_x2_scalar(uint32_t* state, co
 		ROUND_I_LAST(B1, C1, D1, A1, B2, C2, D2, A2, 0xd390, 0xeb86, 11)
 	: [A1]"+&r"(A1), [B1]"+&r"(B1), [C1]"+&r"(C1), [D1]"+&r"(D1),
 	  [A2]"+&r"(A2), [B2]"+&r"(B2), [C2]"+&r"(C2), [D2]"+&r"(D2),
-	  [TMP1]"=&r"(tmp1), [TMP2]"=&r"(tmp2)
+	  [TMP1]"=&r"(tmp1), [TMP2]"=&r"(tmp2) MD5X2_CRC_OUT
 	: [i0]"r"(in0), [i1]"r"(in1),
 	  "m"(*(const uint8_t (*)[64])in0),
 	  "m"(*(const uint8_t (*)[64])in1)
@@ -214,18 +328,35 @@ static HEDLEY_ALWAYS_INLINE void md5_process_block_x2_scalar(uint32_t* state, co
 	state[5] += B2;
 	state[6] += C2;
 	state[7] += D2;
+	MD5X2_CRC_STORE
+#ifdef MD5X2_FUSED_CRC64
+# undef MD5X2_FUSED_CRC64
+# undef ROUND_F_CRC_EVEN
+# undef ROUND_F_CRC_ODD
+# undef ROUND_F_CRC_ODD_LAST
+#endif
+#undef ROUND_F_EX
+#undef ROUND_F_CRC
 #undef ROUND_F
 #undef ROUND_G
 #undef ROUND_H
 #undef ROUND_I
 #undef ROUND_I_LAST
 #undef RF4
+#undef RF4_LAST
 #undef RG4
 #undef RH4
 #undef RI4
+#undef LD2
+#undef LD2_CRC
 
 #undef SETI_L
 #undef SETI_H
 #undef ROR_ADD
 #undef REG
+#undef MD5X2_CRC_STORE
+#undef MD5X2_CRC_UPDATE
+#undef MD5X2_CRC_OUT
+#undef MD5X2_CRC_DECL
+#undef _MD5X2_ARM_ASM_FN
 }
