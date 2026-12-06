@@ -374,6 +374,207 @@ bool do_mb_tests(MD5Multi* hasher, const md5hash expected[MAX_REGIONS], const vo
 	
 	return false;
 }
+
+#ifdef PARPAR_ENABLE_HASHER_MD5CRC
+bool do_zeropad_state_tests(IHasherInput* hasher) {
+	// Test extractBlockStateForZeroPad across arbitrary prefix/data/zeroPad lengths,
+	// including mismatched file/block offsets, comparing against getBlock() and MD5Single.
+	const size_t totalLens[] = {64, 128, 256, 512, 1024, 100, 191, 257};
+	const size_t dataLens[] = {0, 1, 2, 31, 55, 56, 57, 63, 64, 65, 127, 128, 129, 191, 255};
+	const size_t priorBlockLens[] = {0, 17, 63, 64, 65};
+	uint8_t buf[1024];
+	for(size_t i = 0; i < sizeof(buf); i++)
+		buf[i] = (uint8_t)((i * 73 + 19) & 0xff);
+	uint8_t zeros[1024];
+	memset(zeros, 0, sizeof(zeros));
+
+	for(size_t priorLen : priorBlockLens) {
+		for(size_t totalLen : totalLens) {
+			for(size_t dataLen : dataLens) {
+				if(dataLen > totalLen) continue;
+				const uint64_t zeroPad = totalLen - dataLen;
+				const size_t rem = dataLen & 63;
+				if(rem > 0 && zeroPad < 64 - rem) continue;
+
+				// Reference via HasherInput::getBlock + end
+				uint8_t refBlock[20];
+				md5hash refFileMd5;
+				hasher->reset();
+				if(priorLen) {
+					hasher->update(buf + 512, priorLen);
+					uint8_t dummy[20];
+					hasher->getBlock(dummy, 0);
+				}
+				// Split update into two chunks to exercise tmp buffering
+				const size_t split = dataLen > 3 ? (dataLen / 3) : dataLen;
+				if(split) hasher->update(buf, split);
+				if(dataLen > split) hasher->update(buf + split, dataLen - split);
+				hasher->getBlock(refBlock, zeroPad);
+				hasher->end(refFileMd5);
+
+				// Reference via MD5Single
+				MD5Single sgl;
+				md5hash refSglMd5;
+				sgl.reset();
+				sgl.update(buf, dataLen);
+				sgl.update(zeros, zeroPad);
+				sgl.end(refSglMd5);
+				if(memcmp(refBlock, refSglMd5, 16)) {
+					printf("zeropad-ref-mismatch (total=%zu, data=%zu): ", totalLen, dataLen);
+					return true;
+				}
+
+				// Test extractBlockStateForZeroPad
+				uint32_t state[4] = {0, 0, 0, 0};
+				uint64_t zeroBlocks = 0;
+				hasher->reset();
+				if(priorLen) {
+					hasher->update(buf + 512, priorLen);
+					uint8_t dummy[20];
+					hasher->getBlock(dummy, 0);
+				}
+				if(split) hasher->update(buf, split);
+				if(dataLen > split) hasher->update(buf + split, dataLen - split);
+				uint32_t crc = hasher->extractBlockStateForZeroPad(state, zeroPad, zeroBlocks);
+
+				const uint64_t consumedZero = rem ? (64 - rem) : 0;
+				const uint64_t expectedZeroBlocks = (zeroPad - consumedZero) / 64;
+				if(zeroBlocks != expectedZeroBlocks) {
+					printf("zeropad-blocks (total=%zu, data=%zu): ", totalLen, dataLen);
+					return true;
+				}
+				if(crc != readUint32LE(refBlock + 16)) {
+					printf("zeropad-crc (total=%zu, data=%zu): ", totalLen, dataLen);
+					return true;
+				}
+
+				// Verify subsequent block and file MD5 are intact after extractBlockStateForZeroPad
+				md5hash afterFileMd5;
+				hasher->end(afterFileMd5);
+				if(memcmp(afterFileMd5, refFileMd5, 16)) {
+					printf("zeropad-file-md5 (prior=%zu, total=%zu, data=%zu): ", priorLen, totalLen, dataLen);
+					return true;
+				}
+
+				// Verify resumed state finishes identically via MD5Multi(1)
+				const uint64_t remTail = (zeroPad - consumedZero) & 63;
+				const void* zeroPtr = zeros;
+				MD5Multi mb1(1);
+				mb1.reset();
+				mb1.setLaneState(0, state);
+				if(zeroBlocks * 64 + remTail > 0)
+					mb1.update(&zeroPtr, (size_t)(zeroBlocks * 64 + remTail));
+				mb1.endWithTotalLen(totalLen);
+				md5hash gotMd5;
+				mb1.get1(0, gotMd5);
+				if(memcmp(gotMd5, refSglMd5, 16)) {
+					printf("zeropad-md5 (prior=%zu, total=%zu, data=%zu): ", priorLen, totalLen, dataLen);
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+bool do_mb_zeropad_tests(IHasherInput* hi, int numRegions) {
+	// Verify MD5Multi::setLaneState + endWithTotalLen with heterogeneous per-lane
+	// data lengths and zero-pad tails across single-ctx, multi-ctx, and padded-ctx batches.
+	const size_t totalLens[] = {64, 128, 256, 512, 100, 191, 257};
+	static uint8_t laneData[MAX_REGIONS][512];
+	static uint8_t zeroBuf[512];
+	static bool initialized = false;
+	if(!initialized) {
+		memset(zeroBuf, 0, sizeof(zeroBuf));
+		for(int i = 0; i < MAX_REGIONS; i++) {
+			for(size_t j = 0; j < sizeof(laneData[i]); j++)
+				laneData[i][j] = (uint8_t)((i * 131 + j * 17 + 5) & 0xff);
+		}
+		initialized = true;
+	}
+
+	const void* zeroPtrs[MAX_REGIONS];
+	for(int i = 0; i < numRegions; i++)
+		zeroPtrs[i] = zeroBuf;
+
+	for(size_t totalLen : totalLens) {
+		uint32_t laneStates[MAX_REGIONS][4];
+		uint64_t laneZeroBlocks[MAX_REGIONS];
+		md5hash expected[MAX_REGIONS];
+		uint64_t maxZeroBlocks = 0;
+		const size_t remTail = totalLen & 63;
+
+		for(int i = 0; i < numRegions; i++) {
+			// Pick varied data lengths per lane covering 0, sub-block, boundary, and multi-block
+			size_t maxData = totalLen - remTail;
+			size_t dataLen;
+			switch(i % 9) {
+				case 0: dataLen = 0; break;
+				case 1: dataLen = 1; break;
+				case 2: dataLen = 55; break;
+				case 3: dataLen = 56; break;
+				case 4: dataLen = 63; break;
+				case 5: dataLen = 64; break;
+				case 6: dataLen = 65; break;
+				case 7: dataLen = maxData > 0 ? maxData - 1 : 0; break;
+				default: dataLen = maxData; break;
+			}
+			if(dataLen > maxData) dataLen = maxData;
+			const uint64_t zeroPad = totalLen - dataLen;
+
+			// Compute expected via MD5Single
+			MD5Single sgl;
+			sgl.reset();
+			sgl.update(laneData[i], dataLen);
+			sgl.update(zeroBuf, zeroPad);
+			sgl.end(expected[i]);
+
+			// Extract aligned state via IHasherInput
+			hi->reset();
+			hi->update(laneData[i], dataLen);
+			uint32_t crc = hi->extractBlockStateForZeroPad(laneStates[i], zeroPad, laneZeroBlocks[i]);
+			(void)crc;
+			if(laneZeroBlocks[i] > maxZeroBlocks)
+				maxZeroBlocks = laneZeroBlocks[i];
+		}
+
+		MD5Multi mb(numRegions);
+		mb.reset();
+		// Step backwards from maxZeroBlocks down to 0, injecting each lane when its
+		// remaining zero block count matches the current step.
+		for(uint64_t step = maxZeroBlocks; step > 0; step--) {
+			for(int i = 0; i < numRegions; i++) {
+				if(laneZeroBlocks[i] == step)
+					mb.setLaneState(i, laneStates[i]);
+			}
+			mb.update(zeroPtrs, 64);
+		}
+		for(int i = 0; i < numRegions; i++) {
+			if(laneZeroBlocks[i] == 0)
+				mb.setLaneState(i, laneStates[i]);
+		}
+		if(remTail > 0)
+			mb.update(zeroPtrs, remTail);
+		mb.endWithTotalLen(totalLen);
+
+#ifdef _MSC_VER
+		md5hash results[MAX_REGIONS];
+#else
+		md5hash results[numRegions];
+#endif
+		mb.get(results);
+		for(int i = 0; i < numRegions; i++) {
+			md5hash singleRes;
+			mb.get1(i, singleRes);
+			if(memcmp(expected[i], results[i], 16) || memcmp(expected[i], singleRes, 16)) {
+				printf("mb-zeropad mismatch (regions=%d, total=%zu, lane=%d): ", numRegions, totalLen, i);
+				return true;
+			}
+		}
+	}
+	return false;
+}
+#endif
 #endif
 
 int main(void) {
@@ -398,6 +599,9 @@ int main(void) {
 		auto hasher = HasherInput_Create();
 		if(do_tests(hasher, nullptr, nullptr, nullptr)) ERROR(" - FAILED");
 		if(do_ihasher_tests(hasher)) ERROR(" - FAILED");
+		#if defined(PARPAR_ENABLE_HASHER_MD5CRC) && defined(PARPAR_ENABLE_HASHER_MULTIMD5)
+		if(do_zeropad_state_tests(hasher)) ERROR(" - FAILED");
+		#endif
 		hasher->destroy();
 		std::cout << std::endl;
 	}
@@ -441,6 +645,12 @@ int main(void) {
 				ERROR("  - FAILED: regions=" << numRegions << "; size=" << size);
 			delete hasher;
 		}
+		#ifdef PARPAR_ENABLE_HASHER_MD5CRC
+		for(auto& numRegions : regionCounts) {
+			if(do_mb_zeropad_tests(hiScalar, numRegions))
+				ERROR("  - FAILED zeropad: regions=" << numRegions);
+		}
+		#endif
 	}
 	
 	hiScalar->destroy();
