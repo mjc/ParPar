@@ -2,6 +2,7 @@
 #define __THREADQUEUE_H__
 
 #include <memory>
+#include <vector>
 #ifdef USE_LIBUV
 # include <uv.h>
 # define thread_t uv_thread_t
@@ -232,6 +233,7 @@ typedef std::function<void(void*, ThreadMessageQueue<void*>&)> thread_cb_t;
 #if defined(__linux) || defined(__linux__)
 # include <unistd.h>
 # include <sys/prctl.h>
+# include <sched.h>
 #endif
 class MessageThread {
 	ThreadMessageQueue<void*> q;
@@ -322,6 +324,36 @@ class MessageThread {
 			#endif
 		}
 		
+		if(!self->cpuAffinity.empty()) {
+			#if (defined(__linux) || defined(__linux__)) && defined(CPU_ZERO) && defined(CPU_SET)
+			cpu_set_t cpuset;
+			CPU_ZERO(&cpuset);
+			bool hasAny = false;
+			for(int cpu : self->cpuAffinity) {
+				if(cpu >= 0 && cpu < CPU_SETSIZE) {
+					CPU_SET(cpu, &cpuset);
+					hasAny = true;
+				}
+			}
+			if(hasAny)
+				pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+			#elif defined(_WINDOWS) || defined(__WINDOWS__) || defined(_WIN32) || defined(_WIN64)
+			int group = self->cpuAffinity[0] / 64;
+			KAFFINITY mask = 0;
+			for(int cpu : self->cpuAffinity) {
+				if(cpu >= 0 && cpu / 64 == group)
+					mask |= ((KAFFINITY)1 << (cpu % 64));
+			}
+			if(mask) {
+				GROUP_AFFINITY ga;
+				memset(&ga, 0, sizeof(ga));
+				ga.Group = (WORD)group;
+				ga.Mask = mask;
+				SetThreadGroupAffinity(GetCurrentThread(), &ga, NULL);
+			}
+			#endif
+		}
+		
 		self->cb(self->threadData, self->q);
 	}
 	
@@ -342,6 +374,7 @@ class MessageThread {
 		cb = other.cb;
 		name = other.name;
 		lowPrio = other.lowPrio;
+		cpuAffinity = std::move(other.cpuAffinity);
 		
 		other.threadActive = false;
 		other.threadCreated = false;
@@ -350,6 +383,7 @@ class MessageThread {
 public:
 	bool lowPrio;
 	const char* name;
+	std::vector<int> cpuAffinity;
 	MessageThread() {
 		cb = NULL;
 		threadData = NULL;

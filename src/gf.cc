@@ -355,12 +355,12 @@ public:
 		GfProc *self = new GfProc(sliceSize, stagingAreas, cpuOffset, cpuSliceSize, useOcl, getCurrentLoop(ISOLATE 0));
 		size_t usedSliceSize = 0;
 		if(useCpu) {
-			if(cpuInputMaxGrouping) self->par2cpu->setMaxInputBatchSize(cpuInputMaxGrouping);
+			if(cpuInputMaxGrouping) for(auto& cpu : self->par2cpus) cpu->setMaxInputBatchSize(cpuInputMaxGrouping);
 			if(!self->init_cpu((Galois16Methods)cpuMethod, cpuInputGrouping, cpuChunkLen)) {
 				delete self;
 				RETURN_ERROR("Failed to allocate memory");
 			}
-			self->par2cpu->setMinInputBatchSize(cpuInputMinGrouping);
+			for(auto& cpu : self->par2cpus) cpu->setMinInputBatchSize(cpuInputMinGrouping);
 		}
 		int oclI = 0;
 		for(const auto& oclSpec : useOcl) {
@@ -400,7 +400,7 @@ private:
 	bool hasOutput;
 	CallbackWrapper progressCb;
 	PAR2Proc par2;
-	std::unique_ptr<PAR2ProcCPU> par2cpu;
+	std::vector<std::unique_ptr<PAR2ProcCPU>> par2cpus;
 	std::vector<std::unique_ptr<PAR2ProcOCL>> par2ocl;
 	
 	// disable copy constructor
@@ -507,14 +507,41 @@ protected:
 			RETURN_ERROR("Cannot change params whilst running");
 		if(self->isClosed)
 			RETURN_ERROR("Already closed");
-		if(!self->par2cpu.get())
+		if(self->par2cpus.empty())
 			RETURN_ERROR("CPU processing not enabled");
 		
 		if(args.Length() < 1)
 			RETURN_ERROR("Integer required");
-		self->par2cpu->setNumThreads(ARG_TO_NUM(Int32, args[0]));
+		int requested = ARG_TO_NUM(Int32, args[0]);
+		if(self->par2cpus.size() == 1) {
+			self->par2cpus[0]->setNumThreads(requested);
+			RETURN_VAL(Integer::New(ISOLATE self->par2cpus[0]->getNumThreads()));
+		}
+		int total = requested <= 0 ? hardware_concurrency() : requested;
+		size_t totalWeight = 0;
+		for(const auto& cpu : self->par2cpus)
+			totalWeight += cpu->getCpuAffinity().empty() ? 1 : cpu->getCpuAffinity().size();
+		int assigned = 0;
+		int actualTotal = 0;
+		for(size_t i = 0; i < self->par2cpus.size(); i++) {
+			int t;
+			if(i + 1 == self->par2cpus.size()) {
+				t = total - assigned;
+			} else {
+				size_t weight = self->par2cpus[i]->getCpuAffinity().empty() ? 1 : self->par2cpus[i]->getCpuAffinity().size();
+				int remaining = (int)(self->par2cpus.size() - 1 - i);
+				int maxT = total - assigned - remaining;
+				t = (int)((total * weight + totalWeight / 2) / totalWeight);
+				if(t < 1) t = 1;
+				if(t > maxT) t = maxT;
+			}
+			if(t < 1) t = 1;
+			self->par2cpus[i]->setNumThreads(t);
+			assigned += t;
+			actualTotal += self->par2cpus[i]->getNumThreads();
+		}
 		
-		RETURN_VAL(Integer::New(ISOLATE self->par2cpu->getNumThreads()));
+		RETURN_VAL(Integer::New(ISOLATE actualTotal));
 	}
 	
 	FUNC(SetProgressCb) {
@@ -543,16 +570,23 @@ protected:
 			RETURN_ERROR("setRecoverySlices not yet called");
 		
 		Local<Object> ret = NEW_OBJ(Object);
-		if(self->par2cpu.get()) {
-			SET_OBJ(ret, "threads", Integer::New(ISOLATE self->par2cpu->getNumThreads()));
-			SET_OBJ(ret, "method_desc", NEW_STRING(self->par2cpu->getMethodName()));
-			SET_OBJ(ret, "chunk_size", Number::New(ISOLATE self->par2cpu->getChunkLen()));
-			SET_OBJ(ret, "staging_count", Integer::New(ISOLATE self->par2cpu->getStagingAreas()));
-			SET_OBJ(ret, "staging_size", Integer::New(ISOLATE self->par2cpu->getInputBatchSize()));
-			SET_OBJ(ret, "alignment", Integer::New(ISOLATE self->par2cpu->getAlignment()));
-			SET_OBJ(ret, "stride", Integer::New(ISOLATE self->par2cpu->getStride()));
-			SET_OBJ(ret, "slice_mem", Number::New(ISOLATE self->par2cpu->getAllocSliceSize()));
-			SET_OBJ(ret, "num_output_slices", Integer::New(ISOLATE self->par2cpu->getNumRecoverySlices()));
+		if(!self->par2cpus.empty()) {
+			int totalThreads = 0;
+			size_t totalSliceMem = 0;
+			for(const auto& cpu : self->par2cpus) {
+				totalThreads += cpu->getNumThreads();
+				totalSliceMem += cpu->getAllocSliceSize();
+			}
+			const auto& primary = self->par2cpus[0];
+			SET_OBJ(ret, "threads", Integer::New(ISOLATE totalThreads));
+			SET_OBJ(ret, "method_desc", NEW_STRING(primary->getMethodName()));
+			SET_OBJ(ret, "chunk_size", Number::New(ISOLATE primary->getChunkLen()));
+			SET_OBJ(ret, "staging_count", Integer::New(ISOLATE primary->getStagingAreas()));
+			SET_OBJ(ret, "staging_size", Integer::New(ISOLATE primary->getInputBatchSize()));
+			SET_OBJ(ret, "alignment", Integer::New(ISOLATE primary->getAlignment()));
+			SET_OBJ(ret, "stride", Integer::New(ISOLATE primary->getStride()));
+			SET_OBJ(ret, "slice_mem", Number::New(ISOLATE totalSliceMem));
+			SET_OBJ(ret, "num_output_slices", Integer::New(ISOLATE primary->getNumRecoverySlices()));
 		}
 		if(!self->par2ocl.empty()) {
 			Local<Array> oclDevInfo = Array::New(ISOLATE self->par2ocl.size());
@@ -712,8 +746,20 @@ protected:
 			procs.push_back({static_cast<IPAR2ProcBackend*>(proc), spec.sliceOffset, spec.sliceSize});
 		}
 		if(cpuSliceSize) {
-			par2cpu.reset(new PAR2ProcCPU(loop, stagingAreas));
-			procs.push_back({static_cast<IPAR2ProcBackend*>(par2cpu.get()), cpuOffset, cpuSliceSize});
+			auto domainPlan = PAR2ProcCPU::planDomainSlices(cpuOffset, cpuSliceSize);
+			if(domainPlan.size() > 1) {
+				for(const auto& dom : domainPlan) {
+					auto proc = new PAR2ProcCPU(loop, stagingAreas);
+					proc->setNumThreads(dom.threads);
+					proc->setCpuAffinity(dom.cpus);
+					par2cpus.push_back(std::unique_ptr<PAR2ProcCPU>(proc));
+					procs.push_back({static_cast<IPAR2ProcBackend*>(proc), dom.offset, dom.size});
+				}
+			} else {
+				auto proc = new PAR2ProcCPU(loop, stagingAreas);
+				par2cpus.push_back(std::unique_ptr<PAR2ProcCPU>(proc));
+				procs.push_back({static_cast<IPAR2ProcBackend*>(proc), cpuOffset, cpuSliceSize});
+			}
 		}
 		// TODO: handle init returning false (currently, it can't)
 		par2.init(sliceSize, procs, [&](unsigned numInputs) {
@@ -730,7 +776,11 @@ protected:
 	}
 	
 	bool init_cpu(Galois16Methods method, unsigned inputGrouping, size_t chunkLen) {
-		return par2cpu->init(method, inputGrouping, chunkLen);
+		for(auto& cpu : par2cpus) {
+			if(!cpu->init(method, inputGrouping, chunkLen))
+				return false;
+		}
+		return true;
 	}
 	bool init_ocl(int idx, Galois16OCLMethods method, unsigned inputGrouping, unsigned targetIters, unsigned targetGrouping, Galois16Methods cksumMethod) {
 		return par2ocl[idx]->init(method, inputGrouping, targetIters, targetGrouping, cksumMethod);

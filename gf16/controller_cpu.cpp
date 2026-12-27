@@ -30,6 +30,70 @@ PAR2ProcCPU::PAR2ProcCPU(IF_LIBUV(uv_loop_t* _loop,) int stagingAreas)
 #endif
 }
 
+void PAR2ProcCPU::setCpuAffinity(const std::vector<int>& cpus) {
+	cpuAffinity = cpus;
+	for(auto& t : transferThreads) if(t) t->cpuAffinity = cpus;
+	for(auto& w : thWorkers)
+		w->cpuAffinity = cpus;
+}
+
+std::vector<PAR2ProcCPUDomainSlice> PAR2ProcCPU::planDomainSlices(
+	size_t sliceOffset, size_t sliceSize, int totalThreads, size_t minSlicePerDomain
+) {
+	std::vector<PAR2ProcCPUDomainSlice> plan;
+	if(totalThreads <= 0)
+		totalThreads = hardware_concurrency();
+	
+	auto domains = detect_cpu_cache_domains();
+	if(domains.size() <= 1 || totalThreads < (int)domains.size())
+		return plan;
+	if(minSlicePerDomain > 0 && sliceSize / domains.size() < minSlicePerDomain)
+		return plan;
+	if(sliceSize < domains.size() * 2)
+		return plan;
+	
+	size_t totalWeight = 0;
+	for(const auto& d : domains)
+		totalWeight += d.cpus.empty() ? 1 : d.cpus.size();
+	if(!totalWeight) return plan;
+	
+	plan.resize(domains.size());
+	size_t pos = 0;
+	int assignedThreads = 0;
+	for(size_t i = 0; i < domains.size(); i++) {
+		size_t weight = domains[i].cpus.empty() ? 1 : domains[i].cpus.size();
+		size_t len;
+		int domThreads;
+		if(i + 1 == domains.size()) {
+			len = sliceSize - pos;
+			domThreads = totalThreads - assignedThreads;
+		} else {
+			size_t remainingDomains = domains.size() - 1 - i;
+			size_t maxLen = sliceSize - pos - remainingDomains * 2;
+			len = (sliceSize * weight) / totalWeight;
+			if(len >= 4096) len &= ~(size_t)4095;
+			else len &= ~(size_t)1;
+			if(len < 2) len = 2;
+			if(len > maxLen) len = maxLen & ~(size_t)1;
+			
+			int maxThreads = totalThreads - assignedThreads - (int)remainingDomains;
+			domThreads = (int)((totalThreads * weight + totalWeight / 2) / totalWeight);
+			if(domThreads < 1) domThreads = 1;
+			if(domThreads > maxThreads) domThreads = maxThreads;
+		}
+		if(domThreads < 1) domThreads = 1;
+		plan[i].offset = sliceOffset + pos;
+		plan[i].size = len;
+		plan[i].threads = domThreads;
+		plan[i].cpus = domains[i].cpus;
+		plan[i].l2Size = domains[i].l2Size;
+		plan[i].l3Size = domains[i].l3Size;
+		pos += len;
+		assignedThreads += domThreads;
+	}
+	return plan;
+}
+
 void PAR2ProcCPU::setSliceSize(size_t _sliceSize) {
 	sliceSize = _sliceSize;
 }
@@ -50,6 +114,7 @@ void PAR2ProcCPU::setNumThreads(int threads) {
 			thWorkers[i].reset(new MessageThread(PAR2ProcCPU::compute_worker, this));
 			thWorkers[i]->lowPrio = true;
 			thWorkers[i]->name = "gf_worker";
+			thWorkers[i]->cpuAffinity = cpuAffinity;
 		}
 	}
 	
@@ -62,6 +127,7 @@ void PAR2ProcCPU::setNumThreads(int threads) {
 		for(int i=oldTransfer; i<wantedTransfer; i++) {
 			transferThreads[i].reset(new MessageThread(PAR2ProcCPU::transfer_slice, this));
 			transferThreads[i]->name = "gf_transfer";
+			transferThreads[i]->cpuAffinity = cpuAffinity;
 		}
 	}
 	

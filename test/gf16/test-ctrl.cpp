@@ -9,7 +9,6 @@
 #include "controller.h"
 #include "controller_cpu.h"
 #include "controller_ocl.h"
-#include "cpu_topology.h"
 #include "gfmat_coeff.h"
 #include <iostream>
 #include <stdio.h>
@@ -206,6 +205,154 @@ static void run_test(struct testProps test IF_LIBUV(, std::function<void()> cb))
 	addInputCb(0);
 	
 	// TODO: test re-using PAR2 for multiple passes
+}
+
+static void test_multi_ccd_backends() {
+	// 1. Validate planDomainSlices invariants when multiple domains exist
+	auto domains = detect_cpu_cache_domains();
+	if(domains.size() > 1) {
+		const size_t bigSlice = 2 * 1024 * 1024;
+		auto plan = PAR2ProcCPU::planDomainSlices(0, bigSlice, 16);
+		if(plan.size() != domains.size()) {
+			std::cerr << "CCD plan test: expected " << domains.size() << " slices, got " << plan.size() << std::endl;
+			exit(1);
+		}
+		size_t pos = 0;
+		int sumT = 0;
+		for(const auto& d : plan) {
+			if(d.offset != pos || d.size < 2 || (d.size & 1) || d.threads < 1) {
+				std::cerr << "CCD plan test: invalid slice allocation" << std::endl;
+				exit(1);
+			}
+			pos += d.size;
+			sumT += d.threads;
+		}
+		if(pos != bigSlice || sumT != 16) {
+			std::cerr << "CCD plan test: slice/thread sum mismatch" << std::endl;
+			exit(1);
+		}
+		// Small slices or 1 thread must fall back to empty plan (single backend)
+		if(!PAR2ProcCPU::planDomainSlices(0, 4096, 16).empty() || !PAR2ProcCPU::planDomainSlices(0, bigSlice, 1).empty()) {
+			std::cerr << "CCD plan test: expected fallback for small slice or 1 thread" << std::endl;
+			exit(1);
+		}
+	}
+	
+	// 2. End-to-end 2-backend pinned PAR2Proc test (always runs, even on 1-CCD hosts)
+	const size_t sliceSize = 131072; // 128 KiB
+	const size_t lastSliceSize = sliceSize - 17; // odd final slice crossing both backends
+	const unsigned numIn = 10, numOut = 5;
+	std::vector<std::vector<uint16_t>> inBufs(numIn, std::vector<uint16_t>(sliceSize / 2));
+	std::vector<std::vector<uint16_t>> outBufs(numOut, std::vector<uint16_t>(sliceSize / 2, 0));
+	std::vector<std::vector<uint16_t>> refOuts(numOut, std::vector<uint16_t>(sliceSize / 2, 0));
+	for(unsigned r = 0; r < numIn; r++) {
+		for(size_t i = 0; i < sliceSize / 2; i++)
+			inBufs[r][i] = (uint16_t)((r * 257 + i * 31 + 11) & 0xffff);
+	}
+	uint16_t outs[numOut] = {0, 1, 3, 17, 42};
+	for(unsigned o = 0; o < numOut; o++) {
+		for(unsigned r = 0; r < numIn; r++) {
+			size_t len = (r + 1 == numIn) ? lastSliceSize : sliceSize;
+			uint16_t coeff = gfmat_coeff(r, outs[o]);
+			for(size_t i = 0; i < len / 2; i++)
+				refOuts[o][i] ^= gf16_mul_le(inBufs[r][i], coeff);
+			if(len & 1) {
+				uint16_t lastword = inBufs[r][len / 2];
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+				lastword >>= 8;
+				lastword <<= 8;
+#else
+				lastword &= 0xff;
+#endif
+				refOuts[o][len / 2] ^= gf16_mul_le(lastword, coeff);
+			}
+		}
+	}
+	
+	std::vector<std::vector<int>> pinSets(2);
+	if(domains.size() >= 2) {
+		pinSets[0] = domains[0].cpus;
+		pinSets[1] = domains[1].cpus;
+	} else if(domains.size() == 1 && domains[0].cpus.size() >= 2) {
+		size_t mid = domains[0].cpus.size() / 2;
+		pinSets[0].assign(domains[0].cpus.begin(), domains[0].cpus.begin() + mid);
+		pinSets[1].assign(domains[0].cpus.begin() + mid, domains[0].cpus.end());
+	}
+	
+	PAR2Proc proc;
+	PAR2ProcCPU cpu0(IF_LIBUV(loop,) 2);
+	PAR2ProcCPU cpu1(IF_LIBUV(loop,) 2);
+	cpu0.setNumThreads(2);
+	cpu1.setNumThreads(2);
+	if(!pinSets[0].empty()) cpu0.setCpuAffinity(pinSets[0]);
+	if(!pinSets[1].empty()) cpu1.setCpuAffinity(pinSets[1]);
+	
+	size_t half = sliceSize / 2;
+	std::vector<struct PAR2ProcBackendAlloc> backends{{&cpu0, 0, half}, {&cpu1, half, sliceSize - half}};
+#ifdef USE_LIBUV
+	unsigned curIn = 0;
+	bool done = false;
+	auto feed = [&](unsigned) {
+		while(curIn < numIn) {
+			size_t len = (curIn + 1 == numIn) ? lastSliceSize : sliceSize;
+			if(!proc.addInput(inBufs[curIn].data(), len, (uint16_t)curIn, false, nullptr))
+				break;
+			curIn++;
+		}
+		if(curIn == numIn) {
+			curIn++;
+			proc.endInput([&]() {
+				auto rem = std::make_shared<unsigned>(numOut);
+				for(unsigned o = 0; o < numOut; o++) {
+					proc.getOutput(o, outBufs[o].data(), [&, o, rem](bool ok) {
+						if(!ok) {
+							std::cerr << "Multi-CCD test: checksum failed for output " << o << std::endl;
+							exit(1);
+						}
+						if(--(*rem) == 0) {
+							proc.deinit([&]() { done = true; });
+						}
+					});
+				}
+			});
+		}
+	};
+	proc.init(sliceSize, backends, feed);
+#else
+	proc.init(sliceSize, backends);
+#endif
+	if(!cpu0.init(GF16_AUTO) || !cpu1.init(GF16_AUTO) || !proc.setRecoverySlices(numOut, outs)) {
+		std::cerr << "Multi-CCD test: init failed" << std::endl;
+		exit(1);
+	}
+#ifdef USE_LIBUV
+	feed(0);
+	uv_run(loop, UV_RUN_DEFAULT);
+	if(!done) {
+		std::cerr << "Multi-CCD test: libuv loop ended early" << std::endl;
+		exit(1);
+	}
+#else
+	for(unsigned r = 0; r < numIn; r++) {
+		size_t len = (r + 1 == numIn) ? lastSliceSize : sliceSize;
+		proc.waitForAdd();
+		proc.addInput(inBufs[r].data(), len, (uint16_t)r, false);
+	}
+	proc.endInput().wait();
+	for(unsigned o = 0; o < numOut; o++) {
+		if(!proc.getOutput(o, outBufs[o].data()).get()) {
+			std::cerr << "Multi-CCD test: checksum failed for output " << o << std::endl;
+			exit(1);
+		}
+	}
+	proc.deinit();
+#endif
+	for(unsigned o = 0; o < numOut; o++) {
+		if(memcmp(outBufs[o].data(), refOuts[o].data(), sliceSize) != 0) {
+			std::cerr << "Multi-CCD test: output " << o << " mismatch" << std::endl;
+			exit(1);
+		}
+	}
 }
 
 static void assert_eq_u(const char* name, unsigned actual, unsigned expected) {
@@ -567,9 +714,10 @@ int real_main(int argc, char** argv) {
 	};
 	
 	if(useCpu && !useOcl) {
+		test_multi_ccd_backends();
 		test_l3_batch_sizing();
 	}
-
+	
 #ifdef USE_LIBUV
 	testRunner();
 	uv_run(loop, UV_RUN_DEFAULT);

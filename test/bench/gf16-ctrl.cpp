@@ -56,6 +56,7 @@ struct benchProps {
 	bool _isEmpty;
 };
 static int cpuThreads = 0;
+static bool useCpuDomains = true;
 
 
 // globals
@@ -252,20 +253,34 @@ static bool run_next_bench(struct benchProps* prevTest = nullptr) {
 }
 
 static void run_bench(struct benchProps test) {
-	PAR2ProcCPU* par2cpu = nullptr;
+	std::vector<PAR2ProcCPU*> par2cpus;
 	PAR2ProcOCL* par2ocl = nullptr;
 	std::vector<struct PAR2ProcBackendAlloc> procs;
 	
 	if(test.hasCPU) {
-		procs.push_back({par2cpu = new PAR2ProcCPU(IF_LIBUV(loop)), test.oclSize, TEST_SIZE-test.oclSize});
-		if(cpuThreads) par2cpu->setNumThreads(cpuThreads);
+		size_t cpuSize = TEST_SIZE - test.oclSize;
+		auto domainPlan = useCpuDomains ? PAR2ProcCPU::planDomainSlices(test.oclSize, cpuSize, cpuThreads ? cpuThreads : -1) : std::vector<PAR2ProcCPUDomainSlice>();
+		if(domainPlan.size() > 1) {
+			for(const auto& dom : domainPlan) {
+				auto* cpu = new PAR2ProcCPU(IF_LIBUV(loop));
+				cpu->setNumThreads(dom.threads);
+				cpu->setCpuAffinity(dom.cpus);
+				par2cpus.push_back(cpu);
+				procs.push_back({cpu, dom.offset, dom.size});
+			}
+		} else {
+			auto* cpu = new PAR2ProcCPU(IF_LIBUV(loop));
+			if(cpuThreads) cpu->setNumThreads(cpuThreads);
+			par2cpus.push_back(cpu);
+			procs.push_back({cpu, test.oclSize, cpuSize});
+		}
 	}
 	if(test.hasOCL) procs.push_back({par2ocl = new PAR2ProcOCL(IF_LIBUV(loop,) test.oclPlatform, test.oclDevice), 0, test.oclSize});
 	
 	
 	auto deinitCb = [=]() {
 		// delete stuff
-		delete par2cpu;
+		for(auto* cpu : par2cpus) delete cpu;
 		delete par2ocl;
 		
 		auto curTest = test;
@@ -279,9 +294,11 @@ static void run_bench(struct benchProps test) {
 		
 		printf(osStatNum, (double)((TEST_SIZE*numRegions*numOutputs)/1048576) / bestTime);
 #ifdef DEBUG_STAT_THREAD_EMPTY
-		if(par2cpu) {
+		if(!par2cpus.empty()) {
+			unsigned idleTotal = 0;
+			for(auto* cpu : par2cpus) idleTotal += cpu->getWorkerIdleCount();
 			// TODO: think of better way to print this
-			std::cerr << " " << par2cpu->getWorkerIdleCount() << " empty events" << std::endl;
+			std::cerr << " " << idleTotal << " empty events" << std::endl;
 		}
 #endif
 		
@@ -294,7 +311,7 @@ static void run_bench(struct benchProps test) {
 	};
 	
 	par2.init(TEST_SIZE, procs IF_LIBUV(, bench_add));
-	if(par2cpu) par2cpu->init(test.cpuMethod, test.inGrouping, test.cpuChunk);
+	for(auto* cpu : par2cpus) cpu->init(test.cpuMethod, test.inGrouping, test.cpuChunk);
 	if(par2ocl) par2ocl->init(test.oclMethod, test.inGrouping, test.oclIters, test.oclGrouping);
 	if(!par2.setRecoverySlices(numOutputs, outIdx)) {
 		printf(osStatFailed);
@@ -326,7 +343,7 @@ static void run_bench(struct benchProps test) {
 
 
 static void show_help() {
-	std::cout << "bench-ctrl [-c] [-g[a|g]] [-p] [-r<rounds("<<NUM_TRIALS<<")>] [-z<test_sizeKB("<<(TEST_SIZE/1024)<<")>] [-s<sizeKB1,sizeKB2...>] [-d<seed>] [-i<inBlocks>] [-o<outBlocks>] [-m<method1,method2...>] [-M<oclMethod1,oclMethod2...>] [-t<threads>] [-b<inBatchSize>]" << std::endl;
+	std::cout << "bench-ctrl [-c] [-g[a|g]] [-p] [-r<rounds("<<NUM_TRIALS<<")>] [-z<test_sizeKB("<<(TEST_SIZE/1024)<<")>] [-s<sizeKB1,sizeKB2...>] [-d<seed>] [-i<inBlocks>] [-o<outBlocks>] [-m<method1,method2...>] [-M<oclMethod1,oclMethod2...>] [-t<threads>] [-b<inBatchSize>] [-N<0|1>]" << std::endl;
 	// TODO: in grouping
 	// tile size (CPU), iters (GPU)
 	// out grouping (GPU)
@@ -384,6 +401,9 @@ int main(int argc, char** argv) {
 			break;
 			case 't':
 				cpuThreads = std::stoul(argv[i] + 2);
+			break;
+			case 'N':
+				useCpuDomains = std::stoul(argv[i] + 2) != 0;
 			break;
 			case 'b':
 				inBatches = {(unsigned)std::stoul(argv[i] + 2)};
