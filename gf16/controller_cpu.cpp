@@ -418,6 +418,7 @@ void PAR2ProcCPU::_deinit() {
 		if(area.src) ALIGN_FREE(area.src);
 		area.src = nullptr;
 		area.procCoeffs.clear();
+		area.computeReqs.clear();
 	}
 	
 	freeProcessingMem();
@@ -723,18 +724,7 @@ FUTURE_RETURN_BOOL_T PAR2ProcCPU::getOutput(unsigned index, void* output  IF_LIB
 
 
 /** main processing **/
-typedef struct __compute_req : PAR2ProcBackendBaseComputeReq {
-	unsigned inputGrouping;
-	uint16_t numOutputs;
-	const uint16_t *outNonZero;
-	const uint16_t* coeffs;
-	size_t len, chunkSize, numChunks;
-	const void* input;
-	void* output;
-	bool add;
-	
-	std::atomic<int>* procRefs;
-} compute_req;
+typedef PAR2ProcCPUComputeReq compute_req;
 
 void PAR2ProcCPU::compute_worker(void* _parent, ThreadMessageQueue<void*>& q) {
 	auto parent = static_cast<PAR2ProcCPU*>(_parent);
@@ -800,17 +790,19 @@ void PAR2ProcCPU::compute_worker(void* _parent, ThreadMessageQueue<void*>& q) {
 #endif
 		
 		// mark that we've done processing this request
-		if(req->procRefs->fetch_sub(1, std::memory_order_acq_rel) <= 1) { // ensure all prior memory operations to be complete at this point; even though a cross-thread signal requires stricter ordering, it's only guaranteed on the sending thread
+		auto* procRefs = req->procRefs;
+#ifndef USE_LIBUV
+		unsigned procIdx = req->procIdx;
+#endif
+		if(procRefs->fetch_sub(1, std::memory_order_acq_rel) <= 1) { // ensure all prior memory operations to be complete at this point; even though a cross-thread signal requires stricter ordering, it's only guaranteed on the sending thread
 			// signal this input group is done with
 #ifdef USE_LIBUV
 			parent->_queueProc.notify(req);
 #else
 			parent->stagingActiveCount_dec();
-			parent->_setAreaActive(req->procIdx, false);
-			delete req;
+			parent->_setAreaActive(procIdx, false);
 #endif
-		} else
-			delete req;
+		}
 	}
 	if(mutScratch)
 		parent->gf->mutScratch_free(mutScratch);
@@ -825,8 +817,30 @@ void PAR2ProcCPU::run_kernel(unsigned inBuf, unsigned numInputs) {
 	bool oldProcessingAdd = processingAdd;
 	processingAdd = true;
 	
+	// distribute chunks evenly across threads. For remaining chunks, try to distribute the outputs evenly across threads, but don't allow a thread to handle more than one remaining chunk
+	size_t fullChunksPerThread = numChunks / numThreads;
+	unsigned leftoverChunks = numChunks % numThreads;
+	unsigned threadsPerChunk = 0;
+	unsigned usedThreads = 0;
+	if(leftoverChunks) {
+		// send each chunk to this many threads
+		threadsPerChunk = MIN(numThreads / leftoverChunks, outputExponents.size());
+		assert(threadsPerChunk >= 1);
+		// number of threads that we'll send remaining chunks to
+		usedThreads = threadsPerChunk * leftoverChunks;
+		assert((int)usedThreads <= numThreads);
+	}
+	size_t totalReqs = (fullChunksPerThread ? (size_t)numThreads : 0) + usedThreads;
+	assert(totalReqs >= 1);
+	// The previous batch has released this area. Resize before giving workers
+	// pointers into computeReqs so those pointers stay valid until completion.
+	if(area.computeReqs.size() < totalReqs)
+		area.computeReqs.resize(totalReqs);
+	size_t reqIdx = 0;
+
 	auto makeReq = [&, this](size_t sliceOffset) -> compute_req* {
-		compute_req* req = new compute_req;
+		assert(reqIdx < totalReqs);
+		compute_req* req = &area.computeReqs[reqIdx++];
 		req->numInputs = numInputs;
 		req->inputGrouping = inputBatchSize;
 		req->chunkSize = chunkLen;
@@ -837,22 +851,13 @@ void PAR2ProcCPU::run_kernel(unsigned inBuf, unsigned numInputs) {
 		return req;
 	};
 	
-	// distribute chunks evenly across threads. For remaining chunks, try to distribute the outputs evenly across threads, but don't allow a thread to handle more than one remaining chunk
-	size_t fullChunksPerThread = numChunks / numThreads;
-	unsigned leftoverChunks = numChunks % numThreads;
+	area.procRefs.store((int)totalReqs, std::memory_order_relaxed);
 	size_t chunk = 0;
 	// start off with remaining chunks
 	if(leftoverChunks) {
-		// send each chunk to this many threads
-		unsigned threadsPerChunk = MIN(numThreads / leftoverChunks, outputExponents.size());
-		assert(threadsPerChunk >= 1);
 		// number of outputs to send to a thread (this will be rounded appropriately as it's processed)
 		float outputsPerThread = (float)outputExponents.size() / threadsPerChunk;
 		assert(outputsPerThread >= 1);
-		// number of threads that we'll send remaining chunks to
-		unsigned usedThreads = threadsPerChunk * leftoverChunks;
-		assert((int)usedThreads <= numThreads);
-		area.procRefs.store((fullChunksPerThread ? numThreads : 0) + usedThreads, std::memory_order_relaxed);
 		
 		unsigned thread = 0;
 		for(; chunk < leftoverChunks; chunk++) {
@@ -878,8 +883,7 @@ void PAR2ProcCPU::run_kernel(unsigned inBuf, unsigned numInputs) {
 				thread++;
 			}
 		}
-	} else
-		area.procRefs.store(numThreads, std::memory_order_relaxed);
+	}
 	
 	// distribute chunks evenly across threads
 	if(fullChunksPerThread) {
@@ -898,16 +902,19 @@ void PAR2ProcCPU::run_kernel(unsigned inBuf, unsigned numInputs) {
 		}
 	}
 	assert(chunk == numChunks);
+	assert(reqIdx == totalReqs);
 }
 
 #ifdef USE_LIBUV
 void PAR2ProcCPU::_notifyProc(void* _req) {
 	auto req = static_cast<compute_req*>(_req);
+	unsigned procIdx = req->procIdx;
+	uint16_t numInputs = req->numInputs;
 	stagingActiveCount_dec();
-	staging[req->procIdx].setIsActive(false);
+	staging[procIdx].setIsActive(false);
 	
 	// if add was blocked, allow adds to continue - calling application will need to listen to this event to know to continue
-	if(progressCb) progressCb(req->numInputs);
+	if(progressCb) progressCb(numInputs);
 	
 	/*
 	// TODO: implement for non-libuv if we go ahead with this
@@ -917,8 +924,6 @@ void PAR2ProcCPU::_notifyProc(void* _req) {
 	}
 	*/
 	// TODO: also consider idea of dynamically scaling areas - this removes the notion of a 'full' state, and allows caller to manage maximum outstanding regions
-	
-	delete req;
 }
 #endif
 

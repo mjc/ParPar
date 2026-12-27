@@ -705,6 +705,426 @@ static void test_l3_batch_sizing() {
 	}
 }
 
+static void test_require(bool cond, const char* msg) {
+	if(!cond) {
+		std::cerr << "Regression test failed: " << msg << std::endl;
+		exit(1);
+	}
+}
+
+static void test_thread_message_queue_popall_into() {
+	ThreadMessageQueue<int> q;
+	int inlineBuf[8];
+	std::vector<int> overflow;
+
+	// Empty queue
+	overflow.push_back(999);
+	test_require(q.popall_into(inlineBuf, overflow) == 0, "empty popall_into count");
+	test_require(overflow.empty(), "empty popall_into clears overflow");
+
+	// Single-item drain
+	q.push(42);
+	test_require(q.popall_into(inlineBuf, overflow) == 1, "single popall_into count");
+	test_require(inlineBuf[0] == 42 && overflow.empty(), "single popall_into value");
+
+	// Exact inline capacity (8 items)
+	for(int i = 0; i < 8; i++) q.push(100 + i);
+	test_require(q.popall_into(inlineBuf, overflow) == 8, "inline capacity count");
+	test_require(overflow.empty(), "inline capacity has no overflow");
+	for(int i = 0; i < 8; i++)
+		test_require(inlineBuf[i] == 100 + i, "inline capacity FIFO order");
+
+	// Overflow (> inline capacity) and reentrant push after mutex release
+	for(int i = 0; i < 20; i++) q.push(i);
+	test_require(q.popall_into(inlineBuf, overflow) == 8, "overflow inline count");
+	test_require(overflow.size() == 12, "overflow vector count");
+	for(size_t i = 0; i < 8; i++) {
+		test_require(inlineBuf[i] == (int)i, "overflow inline FIFO order");
+		if(i == 0) q.push(999); // simulates reentrant push during callback
+	}
+	for(size_t i = 0; i < overflow.size(); i++)
+		test_require(overflow[i] == (int)(i + 8), "overflow vector FIFO order");
+	test_require(q.popall_into(inlineBuf, overflow) == 1, "reentrant push count");
+	test_require(inlineBuf[0] == 999 && overflow.empty(), "reentrant push value");
+}
+
+#ifdef USE_LIBUV
+struct NotifyQueueTester {
+	ThreadNotifyQueue<NotifyQueueTester> queue;
+	std::vector<int> received;
+	bool didReentrant;
+	uv_loop_t* localLoop;
+
+	explicit NotifyQueueTester(uv_loop_t* l)
+	: queue(l, this, &NotifyQueueTester::onItem), didReentrant(false), localLoop(l) {}
+
+	void onItem(void* item) {
+		int val = (int)(uintptr_t)item;
+		received.push_back(val);
+		if(val == 1000 && !didReentrant) {
+			didReentrant = true;
+			queue.notify((void*)(uintptr_t)1001);
+		}
+	}
+};
+
+static void test_thread_notify_queue() {
+	uv_loop_t localLoop;
+	test_require(uv_loop_init(&localLoop) == 0, "notify loop init");
+	{
+		NotifyQueueTester tester(&localLoop);
+		// Single item
+		tester.queue.notify((void*)(uintptr_t)7);
+		uv_run(&localLoop, UV_RUN_ONCE);
+		test_require(tester.received.size() == 1 && tester.received[0] == 7, "notify single item");
+
+		// Exact inline burst (8 items)
+		tester.received.clear();
+		for(int i = 1; i <= 8; i++) tester.queue.notify((void*)(uintptr_t)i);
+		uv_run(&localLoop, UV_RUN_ONCE);
+		test_require(tester.received.size() == 8, "notify inline burst count");
+		for(int i = 0; i < 8; i++) test_require(tester.received[i] == i + 1, "notify inline burst FIFO");
+
+		// Overflow burst (20 items)
+		tester.received.clear();
+		for(int i = 1; i <= 20; i++) tester.queue.notify((void*)(uintptr_t)i);
+		uv_run(&localLoop, UV_RUN_ONCE);
+		test_require(tester.received.size() == 20, "notify overflow burst count");
+		for(int i = 0; i < 20; i++) test_require(tester.received[i] == i + 1, "notify overflow burst FIFO");
+
+		// Reentrant notify inside callback
+		tester.received.clear();
+		tester.queue.notify((void*)(uintptr_t)1000);
+		uv_run(&localLoop, UV_RUN_ONCE);
+		test_require(tester.didReentrant, "notify reentrant triggered");
+		// Drain the follow-up turn scheduled by reentrant notify
+		if(tester.received.size() < 2) uv_run(&localLoop, UV_RUN_ONCE);
+		test_require(tester.received.size() == 2 && tester.received[0] == 1000 && tester.received[1] == 1001, "notify reentrant FIFO");
+
+		tester.queue.close();
+		uv_run(&localLoop, UV_RUN_DEFAULT);
+	}
+	test_require(uv_loop_close(&localLoop) == 0, "notify loop close");
+}
+
+class FakeProcBackend : public IPAR2ProcBackend {
+public:
+	bool full;
+	bool syncCb;
+	unsigned addCalls;
+	unsigned canAddCalls;
+	size_t lastOffsetSize;
+	std::vector<uint16_t> seenInputs;
+	std::vector<PAR2ProcPlainCb> pendingCbs;
+
+	explicit FakeProcBackend(uv_loop_t* l)
+	: IPAR2ProcBackend(l), full(false), syncCb(false), addCalls(0), canAddCalls(0), lastOffsetSize(0) {}
+
+	void setSliceSize(size_t) override {}
+	bool setCurrentSliceSize(size_t) override { return true; }
+	bool setRecoverySlices(unsigned numSlices, const uint16_t*) override {
+		outputExponents.assign(numSlices, 1);
+		return true;
+	}
+	PAR2ProcBackendAddResult canAdd() const override {
+		const_cast<FakeProcBackend*>(this)->canAddCalls++;
+		return full ? PROC_ADD_FULL : PROC_ADD_OK;
+	}
+	void addInput(const void*, size_t size, uint16_t inputNum, bool, const PAR2ProcPlainCb& cb) override {
+		addCalls++;
+		lastOffsetSize = size;
+		seenInputs.push_back(inputNum);
+		if(syncCb) {
+			if(cb) cb();
+		} else {
+			pendingCbs.push_back(cb);
+		}
+	}
+	void addInput(const void* b, size_t size, const uint16_t* coeffs, bool flush, const PAR2ProcPlainCb& cb) override {
+		addInput(b, size, coeffs[0], flush, cb);
+	}
+	void dummyInput(uint16_t, bool) override {}
+	bool fillInput(const void*) override { return true; }
+	void flush() override {}
+	void getOutput(unsigned, void*, const PAR2ProcOutputCb& cb) override { if(cb) cb(true); }
+	void freeProcessingMem() override {}
+
+	void completeAll() {
+		std::vector<PAR2ProcPlainCb> cbs;
+		cbs.swap(pendingCbs);
+		for(auto& cb : cbs) if(cb) cb();
+	}
+protected:
+	void _notifySent(void*) override {}
+	void _notifyRecv(void*) override {}
+	void _notifyProc(void*) override {}
+	void _deinit() override {}
+};
+
+static void test_add_preflight_retry() {
+	uv_loop_t localLoop;
+	test_require(uv_loop_init(&localLoop) == 0, "add preflight loop init");
+
+	uint8_t dummyBuf[256] = {};
+	// 1. Two-backend all-success, retry after preflight rejection, and past-end slice
+	{
+		FakeProcBackend b0(&localLoop), b1(&localLoop);
+		PAR2Proc proc;
+		test_require(proc.init(128, {{&b0, 0, 64}, {&b1, 64, 64}}), "2-backend init");
+
+		int userCbCalls = 0;
+		// All-success path
+		test_require(proc.addInput(dummyBuf, 128, 1, false, [&]() { userCbCalls++; }), "all-success addInput");
+		test_require(b0.addCalls == 1 && b1.addCalls == 1, "all-success submitted to both");
+		b0.completeAll();
+		test_require(userCbCalls == 0, "cb waits for both backends");
+		b1.completeAll();
+		test_require(userCbCalls == 1, "cb fires once after both backends");
+
+		// Reject both submissions while b1 is full
+		b1.full = true;
+		int oldCbCalls = 0, retryCbCalls = 0;
+		test_require(!proc.addInput(dummyBuf, 128, 2, false, [&]() { oldCbCalls++; }), "full backend blocks submission");
+		test_require(b0.addCalls == 1 && b1.addCalls == 1, "preflight rejects both backends");
+		b0.completeAll();
+		test_require(oldCbCalls == 0, "rejected submission does not fire a callback");
+
+		// Retry while b1 still full submits to neither
+		test_require(!proc.addInput(dummyBuf, 128, 2, false, [&]() { oldCbCalls++; }), "still-full retry returns false");
+		test_require(b0.addCalls == 1 && b1.addCalls == 1, "still-full retry submits nothing");
+
+		// Submit both once b1 is ready
+		b1.full = false;
+		test_require(proc.addInput(dummyBuf, 128, 2, false, [&]() { retryCbCalls++; }), "retry succeeds");
+		test_require(b0.addCalls == 2 && b1.addCalls == 2, "retry submits both once");
+		b0.completeAll();
+		test_require(retryCbCalls == 0, "retry waits for both");
+		b1.completeAll();
+		test_require(oldCbCalls == 0 && retryCbCalls == 1, "only the successful retry fires a callback");
+
+		// Follow-up all-success path after retry
+		int afterCbCalls = 0;
+		test_require(proc.addInput(dummyBuf, 128, 3, false, [&]() { afterCbCalls++; }), "post-retry all-success");
+		test_require(b0.addCalls == 3 && b1.addCalls == 3, "post-retry submitted to both");
+		b0.completeAll();
+		b1.completeAll();
+		test_require(afterCbCalls == 1, "post-retry cb fires");
+
+		// Past-end slice: only b0 eligible
+		int shortCbCalls = 0;
+		test_require(proc.addInput(dummyBuf, 32, 4, false, [&]() { shortCbCalls++; }), "short slice add");
+		test_require(b0.addCalls == 4 && b1.addCalls == 3 && b0.lastOffsetSize == 32, "short slice skips b1");
+		b0.completeAll();
+		test_require(shortCbCalls == 1, "short slice cb fires immediately after b0");
+
+		// Synchronous callback completion inside addInput
+		b0.syncCb = true;
+		b1.syncCb = true;
+		int syncCbCalls = 0;
+		test_require(proc.addInput(dummyBuf, 128, 5, false, [&]() { syncCbCalls++; }), "sync cb add");
+		test_require(syncCbCalls == 1, "sync cb fired cleanly");
+
+		proc.deinit();
+	}
+
+	// 2. Single-backend full -> retry -> success
+	{
+		FakeProcBackend b0(&localLoop);
+		PAR2Proc proc;
+		test_require(proc.init(64, {{&b0, 0, 64}}), "1-backend init");
+		b0.full = true;
+		int cbCalls = 0;
+		test_require(!proc.addInput(dummyBuf, 64, 1, false, [&]() { cbCalls++; }), "1-backend full returns false");
+		test_require(b0.addCalls == 0, "1-backend full submits nothing");
+		b0.full = false;
+		test_require(proc.addInput(dummyBuf, 64, 1, false, [&]() { cbCalls++; }), "1-backend retry succeeds");
+		test_require(b0.addCalls == 1, "1-backend retry submits once");
+		b0.completeAll();
+		test_require(cbCalls == 1, "1-backend cb fires");
+		proc.deinit();
+	}
+
+	// 3. >64 backends fallback path (65 backends)
+	{
+		std::vector<std::unique_ptr<FakeProcBackend>> owns;
+		std::vector<PAR2ProcBackendAlloc> allocs;
+		for(size_t i = 0; i < 65; i++) {
+			owns.emplace_back(new FakeProcBackend(&localLoop));
+			allocs.push_back({owns.back().get(), i * 2, 2});
+		}
+		PAR2Proc proc;
+		test_require(proc.init(130, allocs), "65-backend init");
+
+		owns[64]->full = true;
+		int cbCalls = 0;
+		test_require(!proc.addInput(dummyBuf, 130, 10, false, [&]() { cbCalls++; }), "65-backend preflight fails");
+		for(size_t i = 0; i < 64; i++) test_require(owns[i]->addCalls == 0, "65-backend preflight rejects all");
+		test_require(owns[64]->addCalls == 0, "65-backend last skipped when full");
+
+		owns[64]->full = false;
+		test_require(proc.addInput(dummyBuf, 130, 10, false, [&]() { cbCalls++; }), "65-backend retry");
+		for(size_t i = 0; i < 65; i++) test_require(owns[i]->addCalls == 1, "65-backend retry submits all");
+		for(size_t i = 0; i < 65; i++) owns[i]->completeAll();
+		test_require(cbCalls == 1, "65-backend cb fires once");
+
+		proc.deinit();
+	}
+
+	uv_run(&localLoop, UV_RUN_DEFAULT);
+	test_require(uv_loop_close(&localLoop) == 0, "add preflight loop close");
+}
+#endif
+
+static void compute_ref(size_t sliceSize, size_t lastSliceSize, unsigned numInputs, unsigned numOutputs) {
+	for(unsigned output = 0; output < numOutputs; output++) {
+		memset(ref[output], 0, REGION_SIZE);
+		for(unsigned region = 0; region < numInputs; region++) {
+			size_t regionSize = region == numInputs - 1 ? lastSliceSize : sliceSize;
+			uint16_t coeff = gfmat_coeff(inputIndicies[region], outputIndicies[output]);
+			for(size_t i = 0; i < regionSize / sizeof(uint16_t); i++)
+				ref[output][i] ^= gf16_mul_le(src[region][i], coeff);
+			if(regionSize & 1) {
+				size_t idx = regionSize / sizeof(uint16_t);
+				uint16_t lastword = src[region][idx];
+				memset(((uint8_t*)&lastword) + 1, 0, 1);
+				ref[output][idx] ^= gf16_mul_le(lastword, coeff);
+			}
+		}
+	}
+}
+
+static void run_cpu_multipass_test(bool splitTwoBackends) {
+	const size_t fullSlice = REGION_SIZE;
+	const unsigned numInputs = 16;
+	const unsigned numOutputs = 8;
+	const int threadSchedule[] = {4, 4, 8, 2, 4, 4};
+	const size_t sliceSchedule[] = {fullSlice, fullSlice, fullSlice, fullSlice, fullSlice - 1024, fullSlice};
+	const bool dummySchedule[] = {false, false, false, false, false, true};
+	const unsigned numPasses = sizeof(threadSchedule) / sizeof(threadSchedule[0]);
+
+	auto* par2 = new PAR2Proc();
+	auto* cpu0 = new PAR2ProcCPU(IF_LIBUV(loop));
+	PAR2ProcCPU* cpu1 = splitTwoBackends ? new PAR2ProcCPU(IF_LIBUV(loop)) : nullptr;
+	std::vector<PAR2ProcBackendAlloc> allocs;
+	if(splitTwoBackends) {
+		size_t half = fullSlice / 2;
+		allocs.push_back({cpu0, 0, half});
+		allocs.push_back({cpu1, half, fullSlice - half});
+	} else {
+		allocs.push_back({cpu0, 0, fullSlice});
+	}
+
+	unsigned pass = 0;
+	unsigned input = 0;
+	bool done = false;
+	bool deinited = false;
+	std::function<void()> startPass;
+	std::function<void(unsigned)> feed;
+
+	auto finishAll = [&]() {
+		done = true;
+#ifdef USE_LIBUV
+		par2->deinit([&]() { deinited = true; });
+#else
+		par2->deinit();
+		deinited = true;
+#endif
+	};
+
+	auto finishPass = [&]() {
+		if(dummySchedule[pass]) {
+			par2->discardOutput();
+			if(++pass == numPasses) {
+				finishAll();
+				return;
+			}
+			startPass();
+			return;
+		}
+
+		size_t curSlice = sliceSchedule[pass];
+		compute_ref(curSlice, curSlice, numInputs, numOutputs);
+		auto doneCount = std::make_shared<unsigned>(0);
+		for(unsigned o = 0; o < numOutputs; o++) {
+			auto outCb = [&, o, curSlice, doneCount](bool cksumOk) {
+				test_require(cksumOk, "multipass checksum valid");
+				test_require(memcmp(dst[o], ref[o], curSlice) == 0, "multipass output matches reference");
+				if(++(*doneCount) == numOutputs) {
+					par2->discardOutput();
+					if(++pass == numPasses) {
+						finishAll();
+						return;
+					}
+					startPass();
+				}
+			};
+#ifdef USE_LIBUV
+			par2->getOutput(o, dst[o], outCb);
+#else
+			outCb(par2->getOutput(o, dst[o]).get());
+#endif
+		}
+	};
+
+	feed = [&](unsigned) {
+		if(pass >= numPasses || input >= numInputs) return;
+		size_t curSlice = sliceSchedule[pass];
+		while(1) {
+			IF_NOT_LIBUV(par2->waitForAdd());
+			bool added = dummySchedule[pass]
+				? par2->dummyInput(curSlice, inputIndicies[input])
+#ifdef USE_LIBUV
+				: par2->addInput(src[input], curSlice, inputIndicies[input], false, nullptr);
+#else
+				: (par2->addInput(src[input], curSlice, inputIndicies[input], false), true);
+#endif
+#ifdef USE_LIBUV
+			if(!added) break;
+#else
+			(void)added;
+#endif
+			if(++input == numInputs) {
+#ifdef USE_LIBUV
+				par2->endInput(finishPass);
+#else
+				par2->endInput().wait();
+				finishPass();
+#endif
+				break;
+			}
+		}
+	};
+
+	startPass = [&]() {
+		size_t curSlice = sliceSchedule[pass];
+		if(splitTwoBackends) {
+			size_t half = curSlice / 2;
+			half &= ~(size_t)1;
+			test_require(par2->setCurrentSliceSize(curSlice, {{0, half}, {half, curSlice - half}}), "split setCurrentSliceSize");
+		} else {
+			test_require(par2->setCurrentSliceSize(curSlice), "single setCurrentSliceSize");
+		}
+		cpu0->setNumThreads(threadSchedule[pass]);
+		if(cpu1) cpu1->setNumThreads(std::max(1, threadSchedule[pass] / 2));
+		test_require(par2->setRecoverySlices(numOutputs, outputIndicies), "multipass setRecoverySlices");
+		input = 0;
+		feed(0);
+	};
+
+	test_require(par2->init(fullSlice, allocs IF_LIBUV(, feed)), "multipass init");
+	test_require(cpu0->init(GF16_AUTO), "multipass cpu0 init");
+	if(cpu1) test_require(cpu1->init(GF16_AUTO), "multipass cpu1 init");
+
+	startPass();
+#ifdef USE_LIBUV
+	uv_run(loop, UV_RUN_DEFAULT);
+#endif
+	test_require(done && deinited, "multipass completed and deinited");
+	delete par2;
+	delete cpu0;
+	delete cpu1;
+}
+
 static void show_help() {
 	std::cout << "test-ctrl [-v] [-f] [-p[c][g]]" << std::endl;
 	exit(0);
@@ -848,12 +1268,25 @@ int real_main(int argc, char** argv) {
 #ifdef USE_LIBUV
 	testRunner();
 	uv_run(loop, UV_RUN_DEFAULT);
-	uv_loop_close(loop);
-	delete loop;
 #else
 	while(testRunner());
 #endif
 	
+	if(useCpu && !useOcl) {
+		test_thread_message_queue_popall_into();
+#ifdef USE_LIBUV
+		test_thread_notify_queue();
+		test_add_preflight_retry();
+#endif
+		run_cpu_multipass_test(false);
+		run_cpu_multipass_test(true);
+	}
+
+#ifdef USE_LIBUV
+	uv_loop_close(loop);
+	delete loop;
+#endif
+
 	
 	for(int i=0; i<MAX_TEST_REGIONS; i++) {
 		free(src[i]);

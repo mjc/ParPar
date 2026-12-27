@@ -19,6 +19,19 @@ struct PAR2ProcCPUDomainSlice {
 };
 
 
+struct PAR2ProcCPUComputeReq : PAR2ProcBackendBaseComputeReq {
+	unsigned inputGrouping;
+	uint16_t numOutputs;
+	const uint16_t *outNonZero;
+	const uint16_t* coeffs;
+	size_t len, chunkSize, numChunks;
+	const void* input;
+	void* output;
+	bool add;
+
+	std::atomic<int>* procRefs;
+};
+
 class PAR2ProcCPUStaging : public IPAR2ProcStaging {
 public:
 	void* src;
@@ -27,6 +40,7 @@ public:
 	unsigned prepTarget;
 	bool prepReady;
 	uint64_t batchSeq;
+	std::vector<PAR2ProcCPUComputeReq> computeReqs;
 	
 	PAR2ProcCPUStaging() : IPAR2ProcStaging(), src(nullptr), prepDone(0), prepTarget(0), prepReady(false), batchSeq(0) {}
 	~PAR2ProcCPUStaging();

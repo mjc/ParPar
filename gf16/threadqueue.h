@@ -139,6 +139,34 @@ public:
 		return copy;
 	}
 	
+	// Pops all currently queued items in FIFO order into inlineBuf (up to N)
+	// and places any remaining items into overflow (cleared first).
+	// Returns the number of items written to inlineBuf.
+	template<size_t N>
+	size_t popall_into(T (&inlineBuf)[N], std::vector<T>& overflow) {
+		struct MutexUnlockGuard {
+			mutex_t& m;
+			explicit MutexUnlockGuard(mutex_t& m) : m(m) {}
+			~MutexUnlockGuard() { mutex_unlock(m); }
+		};
+		overflow.clear();
+		size_t count = 0;
+		mutex_lock(mutex);
+		MutexUnlockGuard guard(mutex);
+		while(count < N && !q.empty()) {
+			inlineBuf[count++] = std::move(q.front());
+			q.pop();
+		}
+		if(!q.empty()) {
+			overflow.reserve(q.size());
+			while(!q.empty()) {
+				overflow.emplace_back(std::move(q.front()));
+				q.pop();
+			}
+		}
+		return count;
+	}
+
 	size_t size() const {
 		mutex_lock(mutex);
 		size_t s = q.size();
@@ -173,9 +201,15 @@ class ThreadNotifyQueue {
 #endif
 	) {
 		auto self = static_cast<ThreadNotifyQueue*>(handle->data);
-		auto notifications = self->q.popall();
-		for(void* notification : notifications)
-			(self->o->*(self->cb))(notification);
+		auto obj = self->o;
+		auto callback = self->cb;
+		void* inlineItems[8];
+		std::vector<void*> overflow;
+		size_t count = self->q.popall_into(inlineItems, overflow);
+		for(size_t i = 0; i < count; i++)
+			(obj->*callback)(inlineItems[i]);
+		for(void* notification : overflow)
+			(obj->*callback)(notification);
 	}
 public:
 	explicit ThreadNotifyQueue(uv_loop_t* loop, P* object, void (P::*callback)(void*)) {
