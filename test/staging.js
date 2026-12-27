@@ -17,16 +17,15 @@ fs.writeFileSync(input, data);
 var reference;
 // Four recovery slices, two input batches of four, and two output buffers.
 // The native buffers also need a checksum block for every slice.
-var budget = 14 * chunk + 12 * pp.gf_info(0).stride;
+var budget;
 var cases = [
 	{read: slice, limit: 0, reuse: [false]},
-	{read: chunk, limit: budget - 1, reuse: [false, false]},
-	{read: chunk, limit: budget, reuse: [true, false]},
 	{read: chunk, limit: 0, reuse: [true, false]}
 ];
 
 function run() {
 	if(!cases.length) {
+		assert(budget > 0, "missing CPU staging budget");
 		fs.unlinkSync(input);
 		fs.rmdirSync(dir);
 		console.log('Staging tests passed');
@@ -43,6 +42,13 @@ function run() {
 		});
 		var reuse = [];
 		gen.run(function(event) {
+			if(event == 'begin_chunk_pass' && test.read == chunk && !budget) {
+				// Include padding and a checksum block for each CPU domain.
+				var info = gen.gf_info();
+				budget = 12 * info.slice_mem + 2 * chunk;
+				cases.push({read: chunk, limit: budget - 1, reuse: [false, false]});
+				cases.push({read: chunk, limit: budget, reuse: [true, false]});
+			}
 			if(event == 'chunk_pass_complete')
 				reuse.push((gen._chunker || gen.par2).retainInput);
 		}, function(err) {
