@@ -50,7 +50,8 @@ private:
 	std::mutex submitMu;
 	uint64_t nextBatchSeq;
 	uint64_t nextSubmitSeq;
-	void flushReadyBatchesLocked();
+	bool kernelSubmitting;
+	void drainReadyBatches();
 	
 	void set_coeffs(PAR2ProcCPUStaging& area, unsigned idx, uint16_t inputNum);
 	void set_coeffs(PAR2ProcCPUStaging& area, unsigned idx, const uint16_t* inputCoeffs);

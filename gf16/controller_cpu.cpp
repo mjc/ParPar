@@ -18,7 +18,7 @@ PAR2ProcCPUStaging::~PAR2ProcCPUStaging() {
 
 /** initialization **/
 PAR2ProcCPU::PAR2ProcCPU(IF_LIBUV(uv_loop_t* _loop,) int stagingAreas)
-: IPAR2ProcBackend(IF_LIBUV(_loop)), sliceSize(0), numThreads(0), gf(NULL), staging(stagingAreas), memProcessing(NULL), transferRR(0), nextBatchSeq(0), nextSubmitSeq(0) {
+: IPAR2ProcBackend(IF_LIBUV(_loop)), sliceSize(0), numThreads(0), gf(NULL), staging(stagingAreas), memProcessing(NULL), transferRR(0), nextBatchSeq(0), nextSubmitSeq(0), kernelSubmitting(false) {
 	
 	// default number of threads = number of CPUs available
 	setNumThreads(-1);
@@ -98,6 +98,7 @@ bool PAR2ProcCPU::init(Galois16Methods method, unsigned _inputGrouping, size_t _
 	nextBatchSeq = 0;
 	nextSubmitSeq = 0;
 	transferRR = 0;
+	kernelSubmitting = false;
 	if(!reallocMemInput()) // allocate input staging area
 		ret = false;
 	processingAdd = false;
@@ -221,7 +222,6 @@ PAR2ProcCPU::~PAR2ProcCPU() {
 }
 
 /** prepare **/
-// TODO: future idea: multiple prepare threads? Not sure if there's a case where it's particularly beneficial...
 struct transfer_data {
 	bool finish; // false = prepare, true = finish
 	
@@ -234,7 +234,6 @@ struct transfer_data {
 	
 	// prepare specific
 	size_t dstLen;
-	unsigned submitInBufs;
 	unsigned inBufId;
 	NOTIFY_DECL(cbPrep, promPrep);
 	
@@ -243,22 +242,32 @@ struct transfer_data {
 	int cksumSuccess;
 };
 
-void PAR2ProcCPU::flushReadyBatchesLocked() {
-	bool progressed = true;
-	while(progressed) {
-		progressed = false;
+void PAR2ProcCPU::drainReadyBatches() {
+	std::unique_lock<std::mutex> lk(submitMu);
+	if(kernelSubmitting) return;
+	kernelSubmitting = true;
+	while(true) {
+		int readyIdx = -1;
+		unsigned readyCount = 0;
 		for(unsigned i = 0; i < staging.size(); i++) {
 			auto& area = staging[i];
 			if(area.prepReady && area.batchSeq == nextSubmitSeq) {
-				unsigned count = area.prepTarget;
+				readyIdx = (int)i;
+				readyCount = area.prepTarget;
 				area.prepDone = 0;
 				area.prepTarget = 0;
 				area.prepReady = false;
 				nextSubmitSeq++;
-				run_kernel(i, count);
-				progressed = true;
+				break;
 			}
 		}
+		if(readyIdx < 0) {
+			kernelSubmitting = false;
+			return;
+		}
+		lk.unlock();
+		run_kernel((unsigned)readyIdx, readyCount);
+		lk.lock();
 	}
 }
 
@@ -271,23 +280,24 @@ void PAR2ProcCPU::transfer_slice(void* _parent, ThreadMessageQueue<void*>& q) {
 			data->cksumSuccess = parent->gf->finish_packed_cksum(data->dst, data->src, data->size, data->numBufs, data->index, data->chunkLen);
 			NOTIFY_DONE(data, parent->_queueRecv, data->promOut, data->cksumSuccess);
 		} else {
-			const bool hasSrc = data->src != NULL;
-			const unsigned inBufId = data->inBufId;
-			if(hasSrc)
+			if(data->src) {
 				parent->gf->prepare_packed_cksum(data->dst, data->src, data->size, data->dstLen, data->numBufs, data->index, data->chunkLen);
+				bool ready = false;
+				{
+					std::lock_guard<std::mutex> lk(parent->submitMu);
+					auto& area = parent->staging[data->inBufId];
+					area.prepDone++;
+					if(area.prepTarget && area.prepDone == area.prepTarget) {
+						area.prepReady = true;
+						ready = true;
+					}
+				}
+				if(ready)
+					parent->drainReadyBatches();
+			}
 			
 			// signal main thread that prepare has completed so input buffer can be reused
 			NOTIFY_DONE(data, parent->_queueSent, data->promPrep);
-			
-			if(hasSrc) {
-				std::lock_guard<std::mutex> lk(parent->submitMu);
-				auto& area = parent->staging[inBufId];
-				area.prepDone++;
-				if(area.prepTarget && area.prepDone == area.prepTarget) {
-					area.prepReady = true;
-					parent->flushReadyBatchesLocked();
-				}
-			}
 		}
 		IF_NOT_LIBUV(delete data);
 	}
@@ -344,19 +354,19 @@ FUTURE_RETURN_T PAR2ProcCPU::_addInput(const void* buffer, size_t size, T inputN
 	data->chunkLen = chunkLen;
 	IF_LIBUV(data->cbPrep = cb);
 	
-	data->submitInBufs = (flush || currentStagingInputs == inputBatchSize || (
+	unsigned submitInBufs = (flush || currentStagingInputs == inputBatchSize || (
 		// allow submitting early if there's no active processing
 		stagingActiveCount_get() == 0 && staging.size() > 1 && currentStagingInputs >= minInBatchSize
 	)) ? currentStagingInputs : 0;
 	data->inBufId = currentStagingArea;
 	
-	if(data->submitInBufs) {
+	if(submitInBufs) {
 		stagingActiveCount_inc();
 		area.setIsActive(true); // lock this buffer until processing is complete
 		statBatchesStarted++;
 		{
 			std::lock_guard<std::mutex> lk(submitMu);
-			area.prepTarget = data->submitInBufs;
+			area.prepTarget = submitInBufs;
 			area.batchSeq = nextBatchSeq++;
 		}
 		currentStagingInputs = 0;
@@ -438,6 +448,7 @@ void PAR2ProcCPU::flush() {
 	if(++currentStagingArea == staging.size())
 		currentStagingArea = 0;
 	
+	bool ready = false;
 	{
 		std::lock_guard<std::mutex> lk(submitMu);
 		auto& area = staging[bufId];
@@ -445,9 +456,11 @@ void PAR2ProcCPU::flush() {
 		area.batchSeq = nextBatchSeq++;
 		if(area.prepDone == area.prepTarget) {
 			area.prepReady = true;
-			flushReadyBatchesLocked();
+			ready = true;
 		}
 	}
+	if(ready)
+		drainReadyBatches();
 }
 
 /** finish **/
