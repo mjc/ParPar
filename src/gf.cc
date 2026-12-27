@@ -797,6 +797,7 @@ protected:
 			for(const auto& dom : domainPlan) {
 				auto proc = new PAR2ProcCPU(uvLoop, allocStagingAreas);
 				proc->setNumThreads(dom.threads);
+				proc->setL3CacheSize(dom.l3Size);
 				proc->setCpuAffinity(dom.cpus);
 				par2cpus.push_back(std::unique_ptr<PAR2ProcCPU>(proc));
 				cpuDomainRanges.push_back({dom.offset, dom.size});

@@ -264,6 +264,7 @@ static void run_bench(struct benchProps test) {
 			for(const auto& dom : domainPlan) {
 				auto* cpu = new PAR2ProcCPU(IF_LIBUV(loop));
 				cpu->setNumThreads(dom.threads);
+				cpu->setL3CacheSize(dom.l3Size);
 				if(cpuDomainMode == 1)
 					cpu->setCpuAffinity(dom.cpus);
 				par2cpus.push_back(cpu);

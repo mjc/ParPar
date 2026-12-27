@@ -242,6 +242,18 @@ static void test_multi_ccd_backends() {
 		return doms;
 	};
 	verify_domain_plan("2x16", PAR2ProcCPU::planDomainSlicesForDomains(makeDomains({16, 16}), 0, 2 * 1024 * 1024, 16, 65536), 2, 0, 2 * 1024 * 1024, 16, 65536);
+	// Equal-sized slice partitions can have different staging budgets.
+	{
+		auto domains = makeDomains({16, 16});
+		domains[1].l3Size = 96 * 1024 * 1024;
+		auto plan = PAR2ProcCPU::planDomainSlicesForDomains(domains, 0, 4 * 1024 * 1024, 16, 65536);
+		verify_domain_plan("mixed L3", plan, 2, 0, 4 * 1024 * 1024, 16, 65536);
+		if(PAR2ProcCPU::calcAutoInputBatchSize(12, 1, plan[0].size, 8, 2, plan[0].l3Size) != 3 ||
+		   PAR2ProcCPU::calcAutoInputBatchSize(12, 1, plan[1].size, 8, 2, plan[1].l3Size) != 9) {
+			std::cerr << "CCD plan test: incorrect per-domain batch size" << std::endl;
+			exit(1);
+		}
+	}
 	verify_domain_plan("3x8 offset", PAR2ProcCPU::planDomainSlicesForDomains(makeDomains({8, 8, 8}), 4096, 3 * 1024 * 1024 + 2, 12, 65536), 3, 4096, 3 * 1024 * 1024 + 2, 12, 65536);
 	verify_domain_plan("6x8", PAR2ProcCPU::planDomainSlicesForDomains(makeDomains({8, 8, 8, 8, 8, 8}), 0, 6 * 1024 * 1024, 24, 65536), 6, 0, 6 * 1024 * 1024, 24, 65536);
 	verify_domain_plan("32x4", PAR2ProcCPU::planDomainSlicesForDomains(makeDomains(std::vector<size_t>(32, 4)), 0, 32 * 131072, 64, 65536), 32, 0, 32 * 131072, 64, 65536);
