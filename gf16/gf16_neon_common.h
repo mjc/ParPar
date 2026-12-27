@@ -106,6 +106,10 @@ static HEDLEY_ALWAYS_INLINE uint8x16_t vmakeq_u8(
 #  else
 #   define PREFETCH_MEM(addr, rw) __prefetch(addr)
 #  endif
+# elif defined(__aarch64__) && defined(__APPLE__)
+// Apple's AArch64 cores already handle these streams well; software prefetch tends
+// to add LSU pressure instead of helping.
+#  define PREFETCH_MEM(addr, rw) do { UNUSED(addr); UNUSED(rw); } while(0)
 # else
 #  define PREFETCH_MEM(addr, rw) __builtin_prefetch(addr, rw, 2)
 # endif
