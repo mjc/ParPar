@@ -269,7 +269,7 @@ public:
 		bool useCpu = true;
 		int stagingAreas = 2;
 		int cpuMethod = GF16_AUTO;
-		unsigned cpuInputGrouping = 0, cpuInputMinGrouping = 0;
+		unsigned cpuInputGrouping = 0, cpuInputMinGrouping = 0, cpuInputMaxGrouping = 0;
 		size_t cpuChunkLen = 0;
 		size_t cpuOffset = 0, cpuSliceSize = sliceSize;
 #define ASSIGN_INT_VAL(prop, key, var, type) \
@@ -290,6 +290,9 @@ public:
 				if(cpuInputGrouping > 32768)
 					RETURN_ERROR("Input batchsize is invalid");
 				ASSIGN_INT_VAL(prop, "input_minbatchsize", cpuInputMinGrouping, Uint32)
+				ASSIGN_INT_VAL(prop, "input_maxbatchsize", cpuInputMaxGrouping, Uint32)
+				if(cpuInputMaxGrouping > 32768)
+					RETURN_ERROR("Input max batchsize is invalid");
 				ASSIGN_INT_VAL(prop, "chunk_size", cpuChunkLen, Uint32)
 				ASSIGN_INT_VAL(prop, "slice_offset", cpuOffset, Integer)
 				if(cpuOffset & 1 || cpuOffset > sliceSize)
@@ -351,11 +354,14 @@ public:
 		
 		GfProc *self = new GfProc(sliceSize, stagingAreas, cpuOffset, cpuSliceSize, useOcl, getCurrentLoop(ISOLATE 0));
 		size_t usedSliceSize = 0;
-		if(useCpu && !self->init_cpu((Galois16Methods)cpuMethod, cpuInputGrouping, cpuChunkLen)) {
-			delete self;
-			RETURN_ERROR("Failed to allocate memory");
+		if(useCpu) {
+			if(cpuInputMaxGrouping) self->par2cpu->setMaxInputBatchSize(cpuInputMaxGrouping);
+			if(!self->init_cpu((Galois16Methods)cpuMethod, cpuInputGrouping, cpuChunkLen)) {
+				delete self;
+				RETURN_ERROR("Failed to allocate memory");
+			}
+			self->par2cpu->setMinInputBatchSize(cpuInputMinGrouping);
 		}
-		if(useCpu) self->par2cpu->setMinInputBatchSize(cpuInputMinGrouping);
 		int oclI = 0;
 		for(const auto& oclSpec : useOcl) {
 			usedSliceSize += oclSpec.sliceSize;

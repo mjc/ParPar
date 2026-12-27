@@ -3,9 +3,12 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <limits.h>
+#include <errno.h>
 #include <vector>
 #include <algorithm>
-#include <string>
+#include <iterator>
+#include <utility>
 
 #if defined(_WINDOWS) || defined(__WINDOWS__) || defined(_WIN32) || defined(_WIN64)
 # ifndef NOMINMAX
@@ -50,11 +53,27 @@ static inline bool read_sysfs_line(const char* path, char* buf, size_t bufLen) {
 	if(bufLen < 2) return false;
 	int fd = open(path, O_RDONLY);
 	if(fd < 0) return false;
-	ssize_t n = read(fd, buf, bufLen - 1);
+	size_t total = 0;
+	while(total < bufLen - 1) {
+		ssize_t n = read(fd, buf + total, bufLen - 1 - total);
+		if(n < 0) {
+			if(errno == EINTR) continue;
+			close(fd);
+			return false;
+		}
+		if(n == 0) break;
+		total += (size_t)n;
+	}
+	bool truncated = false;
+	if(total == bufLen - 1 && memchr(buf, '\n', total) == NULL) {
+		char extra;
+		ssize_t n = read(fd, &extra, 1);
+		if(n > 0 && extra != '\n' && extra != '\r')
+			truncated = true;
+	}
 	close(fd);
-	if(n <= 0) return false;
-	buf[n] = '\0';
-	// keep first line only and trim trailing whitespace
+	if(total == 0 || truncated) return false;
+	buf[total] = '\0';
 	char* nl = strchr(buf, '\n');
 	if(nl) *nl = '\0';
 	size_t len = strlen(buf);
@@ -64,38 +83,47 @@ static inline bool read_sysfs_line(const char* path, char* buf, size_t bufLen) {
 }
 
 static inline size_t parse_cache_size_str(const char* s) {
+	errno = 0;
 	char* end = NULL;
 	unsigned long long val = strtoull(s, &end, 10);
-	if(end == s || val == 0) return 0;
-	if(*end == 'K' || *end == 'k') val *= 1024ULL;
-	else if(*end == 'M' || *end == 'm') val *= 1024ULL * 1024ULL;
-	else if(*end == 'G' || *end == 'g') val *= 1024ULL * 1024ULL * 1024ULL;
-	return (size_t)val;
+	if(errno == ERANGE || end == s || val == 0) return 0;
+	unsigned long long mult = 1ULL;
+	if(*end == 'K' || *end == 'k') mult = 1024ULL;
+	else if(*end == 'M' || *end == 'm') mult = 1024ULL * 1024ULL;
+	else if(*end == 'G' || *end == 'g') mult = 1024ULL * 1024ULL * 1024ULL;
+	else if(*end != '\0') return 0;
+	if(val > ((unsigned long long)(~(size_t)0)) / mult) return 0;
+	return (size_t)(val * mult);
 }
 
-static inline std::vector<int> parse_cpu_list(const char* s) {
-	std::vector<int> cpus;
+static inline bool parse_cpu_list(const char* s, std::vector<int>& cpus) {
+	cpus.clear();
 	const char* p = s;
 	while(*p) {
 		while(*p == ' ' || *p == ',' || *p == '\t') p++;
 		if(!*p) break;
+		errno = 0;
 		char* end = NULL;
 		long a = strtol(p, &end, 10);
-		if(end == p || a < 0) break;
+		if(errno == ERANGE || end == p || a < 0 || a > INT_MAX - 1) return false;
 		p = end;
 		long b = a;
 		if(*p == '-') {
 			p++;
+			errno = 0;
 			b = strtol(p, &end, 10);
-			if(end == p || b < a) break;
+			if(errno == ERANGE || end == p || b < a || b > INT_MAX - 1) return false;
 			p = end;
 		}
+		if(*p != '\0' && *p != ',' && *p != ' ' && *p != '\t') return false;
+		if((unsigned long)(b - a) > 65536UL) return false;
 		for(long c = a; c <= b; c++)
 			cpus.push_back((int)c);
 	}
+	if(cpus.empty()) return false;
 	std::sort(cpus.begin(), cpus.end());
 	cpus.erase(std::unique(cpus.begin(), cpus.end()), cpus.end());
-	return cpus;
+	return true;
 }
 
 static inline size_t count_cpu_list(const char* s) {
@@ -104,18 +132,21 @@ static inline size_t count_cpu_list(const char* s) {
 	while(*p) {
 		while(*p == ' ' || *p == ',' || *p == '\t') p++;
 		if(!*p) break;
+		errno = 0;
 		char* end = NULL;
 		long a = strtol(p, &end, 10);
-		if(end == p || a < 0) break;
+		if(errno == ERANGE || end == p || a < 0 || a > INT_MAX - 1) return 0;
 		p = end;
 		long b = a;
 		if(*p == '-') {
 			p++;
+			errno = 0;
 			b = strtol(p, &end, 10);
-			if(end == p || b < a) break;
+			if(errno == ERANGE || end == p || b < a || b > INT_MAX - 1) return 0;
 			p = end;
 		}
-		count += (size_t)(b - a + 1);
+		if(*p != '\0' && *p != ',' && *p != ' ' && *p != '\t') return 0;
+		count += (size_t)(b - a) + 1;
 	}
 	return count;
 }
@@ -128,7 +159,8 @@ static inline bool read_cpu_cache_info(int cpuId, size_t& l2Size, size_t& llcSiz
 	size_t l2SharedSize = 0;
 	std::vector<int> l2SharedCpus;
 	char path[160];
-	char buf[256];
+	char buf[4096];
+	char sharedBuf[4096];
 	for(int idx = 0; idx < 16; idx++) {
 		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/level", cpuId, idx);
 		if(!read_sysfs_line(path, buf, sizeof(buf))) {
@@ -139,34 +171,34 @@ static inline bool read_cpu_cache_info(int cpuId, size_t& l2Size, size_t& llcSiz
 		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/type", cpuId, idx);
 		if(!read_sysfs_line(path, buf, sizeof(buf))) continue;
 		if(strcmp(buf, "Instruction") == 0) continue;
-		
+
 		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/size", cpuId, idx);
 		if(!read_sysfs_line(path, buf, sizeof(buf))) continue;
 		size_t sz = parse_cache_size_str(buf);
 		if(!sz) continue;
-		
-		char sharedBuf[256];
+
 		sharedBuf[0] = '\0';
 		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/shared_cpu_list", cpuId, idx);
 		bool hasShared = read_sysfs_line(path, sharedBuf, sizeof(sharedBuf));
-		
+
 		if(level == 2) {
 			size_t nShared = hasShared ? count_cpu_list(sharedBuf) : 0;
-			if(nShared <= 2) {
-				// Private per-core (or SMT-shared) L2
+			if(nShared > 0 && nShared <= 2) {
 				l2Size = sz;
-			} else if(sz >= 4 * 1024 * 1024) {
-				// Cluster-shared large L2 (e.g. ARM/Apple-like big cluster without L3)
+			} else if(nShared > 2 && sz >= 4 * 1024 * 1024) {
 				l2SharedSize = sz;
-				if(llcSharedCpus && hasShared) l2SharedCpus = parse_cpu_list(sharedBuf);
+				if(llcSharedCpus && hasShared) {
+					if(!parse_cpu_list(sharedBuf, l2SharedCpus))
+						l2SharedCpus.clear();
+				}
 			}
 		}
 		if(level >= 3 && level >= bestLevel) {
 			bestLevel = level;
 			llcSize = sz;
 			if(llcSharedCpus) {
-				if(hasShared) *llcSharedCpus = parse_cpu_list(sharedBuf);
-				else llcSharedCpus->clear();
+				if(!hasShared || !parse_cpu_list(sharedBuf, *llcSharedCpus))
+					llcSharedCpus->clear();
 			}
 		}
 	}
@@ -177,15 +209,74 @@ static inline bool read_cpu_cache_info(int cpuId, size_t& l2Size, size_t& llcSiz
 	return (l2Size > 0 || llcSize > 0);
 }
 
+# if defined(CPU_ZERO) && defined(CPU_ISSET)
+struct LinuxAffinityMask {
+#  ifdef CPU_ALLOC
+	cpu_set_t* set;
+	size_t bytes;
+	int numCpus;
+	LinuxAffinityMask() : set(NULL), bytes(0), numCpus(0) {}
+	~LinuxAffinityMask() { if(set) CPU_FREE(set); }
+	bool queryCurrent() {
+		for(int n = 1024; n <= 65536; n *= 2) {
+			cpu_set_t* s = CPU_ALLOC(n);
+			if(!s) return false;
+			size_t sz = CPU_ALLOC_SIZE(n);
+			CPU_ZERO_S(sz, s);
+			if(sched_getaffinity(0, sz, s) == 0) {
+				if(set) CPU_FREE(set);
+				set = s;
+				bytes = sz;
+				numCpus = n;
+				return true;
+			}
+			int err = errno;
+			CPU_FREE(s);
+			if(err != EINVAL) return false;
+		}
+		return false;
+	}
+	bool contains(int cpu) const {
+		return set && cpu >= 0 && cpu < numCpus && CPU_ISSET_S(cpu, bytes, set) != 0;
+	}
+	int firstCpu() const {
+		if(!set) return 0;
+		for(int c = 0; c < numCpus; c++) {
+			if(CPU_ISSET_S(c, bytes, set)) return c;
+		}
+		return 0;
+	}
+#  else
+	cpu_set_t set;
+	bool valid;
+	LinuxAffinityMask() : valid(false) { CPU_ZERO(&set); }
+	bool queryCurrent() {
+		CPU_ZERO(&set);
+		valid = (sched_getaffinity(0, sizeof(set), &set) == 0);
+		return valid;
+	}
+	bool contains(int cpu) const {
+		return valid && cpu >= 0 && cpu < CPU_SETSIZE && CPU_ISSET(cpu, &set) != 0;
+	}
+	int firstCpu() const {
+		if(!valid) return 0;
+		for(int c = 0; c < CPU_SETSIZE; c++) {
+			if(CPU_ISSET(c, &set)) return c;
+		}
+		return 0;
+	}
+#  endif
+private:
+	LinuxAffinityMask(const LinuxAffinityMask&);
+	LinuxAffinityMask& operator=(const LinuxAffinityMask&);
+};
+# endif
+
 static inline int first_allowed_cpu() {
 # if defined(CPU_ZERO) && defined(CPU_ISSET)
-	cpu_set_t procMask;
-	CPU_ZERO(&procMask);
-	if(sched_getaffinity(0, sizeof(procMask), &procMask) == 0) {
-		for(int c = 0; c < CPU_SETSIZE; c++) {
-			if(CPU_ISSET(c, &procMask)) return c;
-		}
-	}
+	LinuxAffinityMask mask;
+	if(mask.queryCurrent())
+		return mask.firstCpu();
 # endif
 	return 0;
 }
@@ -196,24 +287,13 @@ static inline int first_allowed_cpu() {
 static inline std::vector<CpuCacheDomain> detect_cpu_cache_domains() {
 	std::vector<CpuCacheDomain> domains;
 #if defined(__linux) || defined(__linux__)
-	bool hasAffinity = false;
 # if defined(CPU_ZERO) && defined(CPU_ISSET)
-	cpu_set_t procMask;
-	CPU_ZERO(&procMask);
-	if(sched_getaffinity(0, sizeof(procMask), &procMask) == 0)
-		hasAffinity = true;
-# endif
-	auto cpuAllowed = [&](int cpu) -> bool {
-		if(cpu < 0) return false;
-# if defined(CPU_ZERO) && defined(CPU_ISSET)
-		if(hasAffinity) {
-			if(cpu >= CPU_SETSIZE) return false;
-			return CPU_ISSET(cpu, &procMask) != 0;
-		}
-# endif
-		return true;
-	};
-	
+	gf16_cpu_topology_detail::LinuxAffinityMask procMask;
+	// If process affinity cannot be queried reliably, do not partition across CPUs
+	// (avoids widening caller taskset/cpuset restrictions).
+	if(!procMask.queryCurrent())
+		return domains;
+
 	std::vector<int> onlineCpus;
 	DIR* dir = opendir("/sys/devices/system/cpu");
 	if(dir) {
@@ -222,31 +302,32 @@ static inline std::vector<CpuCacheDomain> detect_cpu_cache_domains() {
 			if(strncmp(ent->d_name, "cpu", 3) != 0) continue;
 			const char* p = ent->d_name + 3;
 			if(*p < '0' || *p > '9') continue;
+			errno = 0;
 			char* end = NULL;
 			long id = strtol(p, &end, 10);
-			if(*end != '\0' || id < 0) continue;
-			if(cpuAllowed((int)id))
+			if(errno == ERANGE || *end != '\0' || id < 0 || id > INT_MAX - 1) continue;
+			if(procMask.contains((int)id))
 				onlineCpus.push_back((int)id);
 		}
 		closedir(dir);
 	}
 	std::sort(onlineCpus.begin(), onlineCpus.end());
-	
+
 	for(int cpu : onlineCpus) {
 		size_t l2 = 0, l3 = 0;
 		std::vector<int> shared;
 		if(!gf16_cpu_topology_detail::read_cpu_cache_info(cpu, l2, l3, &shared))
 			continue;
-		if(!l3) continue;
-		
+		// Require complete sharing data; never invent artificial singleton domains.
+		if(!l3 || shared.empty())
+			return std::vector<CpuCacheDomain>();
+
 		std::vector<int> filtered;
 		for(int c : shared) {
-			if(cpuAllowed(c)) filtered.push_back(c);
+			if(procMask.contains(c)) filtered.push_back(c);
 		}
-		if(filtered.empty()) filtered.push_back(cpu);
-		std::sort(filtered.begin(), filtered.end());
-		filtered.erase(std::unique(filtered.begin(), filtered.end()), filtered.end());
-		
+		if(filtered.empty()) continue;
+
 		bool exists = false;
 		for(auto& d : domains) {
 			if(d.cpus == filtered) {
@@ -268,31 +349,63 @@ static inline std::vector<CpuCacheDomain> detect_cpu_cache_domains() {
 		if(a.cpus.empty() || b.cpus.empty()) return a.cpus.size() < b.cpus.size();
 		return a.cpus.front() < b.cpus.front();
 	});
+
+	// Reject inconsistent/overlapping domain sets
+	for(size_t i = 0; i < domains.size(); i++) {
+		for(size_t j = i + 1; j < domains.size(); j++) {
+			std::vector<int> inter;
+			std::set_intersection(
+				domains[i].cpus.begin(), domains[i].cpus.end(),
+				domains[j].cpus.begin(), domains[j].cpus.end(),
+				std::back_inserter(inter)
+			);
+			if(!inter.empty())
+				return std::vector<CpuCacheDomain>();
+		}
+	}
+# endif
 #elif defined(_WINDOWS) || defined(__WINDOWS__) || defined(_WIN32) || defined(_WIN64)
+	bool hasProcMask = false;
+	DWORD_PTR procMask = 0, sysMask = 0;
+	if(GetActiveProcessorGroupCount() == 1 && GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask))
+		hasProcMask = true;
+
 	DWORD len = 0;
 	GetLogicalProcessorInformationEx(RelationCache, NULL, &len);
 	if(len > 0) {
-		std::vector<uint8_t> buf(len);
+		// Align storage to uint64_t / SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX
+		std::vector<uint64_t> buf((len + sizeof(uint64_t) - 1) / sizeof(uint64_t));
 		if(GetLogicalProcessorInformationEx(RelationCache, reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
 			size_t detectedL2 = 0;
 			size_t offset = 0;
-			while(offset < len) {
-				auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + offset);
-				if(info->Size == 0) break;
-				if(info->Relationship == RelationCache && info->Cache.Type != CacheInstruction) {
+			const size_t minCacheRecSize = offsetof(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Cache) + sizeof(CACHE_RELATIONSHIP);
+			const int maskBits = (int)(sizeof(KAFFINITY) * 8);
+			const uint8_t* base = reinterpret_cast<const uint8_t*>(buf.data());
+			while(offset + sizeof(DWORD) * 2 <= len) {
+				auto* info = reinterpret_cast<const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX*>(base + offset);
+				if(info->Size == 0 || info->Size > len - offset) break;
+				if(info->Relationship == RelationCache && info->Size >= minCacheRecSize && info->Cache.Type != CacheInstruction) {
 					if(info->Cache.Level == 2 && info->Cache.CacheSize > 0) {
 						detectedL2 = (size_t)info->Cache.CacheSize;
 					} else if(info->Cache.Level == 3 && info->Cache.CacheSize > 0) {
-						CpuCacheDomain dom;
-						dom.l3Size = (size_t)info->Cache.CacheSize;
-						dom.group = info->Cache.GroupMask.Group;
-						dom.groupMask = (uint64_t)info->Cache.GroupMask.Mask;
-						for(int bit = 0; bit < 64; bit++) {
-							if(dom.groupMask & (1ULL << bit))
-								dom.cpus.push_back(dom.group * 64 + bit);
+						WORD groupCount = info->Cache.GroupCount ? info->Cache.GroupCount : 1;
+						for(WORD g = 0; g < groupCount; g++) {
+							GROUP_AFFINITY ga = (groupCount == 1) ? info->Cache.GroupMask : info->Cache.GroupMasks[g];
+							KAFFINITY mask = ga.Mask;
+							if(hasProcMask && ga.Group == 0)
+								mask &= (KAFFINITY)procMask;
+							if(!mask) continue;
+							CpuCacheDomain dom;
+							dom.l3Size = (size_t)info->Cache.CacheSize;
+							dom.group = ga.Group;
+							dom.groupMask = (uint64_t)mask;
+							for(int bit = 0; bit < maskBits; bit++) {
+								if(mask & ((KAFFINITY)1 << bit))
+									dom.cpus.push_back((int)ga.Group * 64 + bit);
+							}
+							if(!dom.cpus.empty())
+								domains.push_back(std::move(dom));
 						}
-						if(!dom.cpus.empty())
-							domains.push_back(std::move(dom));
 					}
 				}
 				offset += info->Size;
@@ -310,7 +423,7 @@ static inline std::vector<CpuCacheDomain> detect_cpu_cache_domains() {
 	if(sysctlbyname("hw.perflevel0.l2cachesize", &perfL2, &sz, NULL, 0) != 0) perfL2 = 0;
 	sz = sizeof(l2);
 	if(sysctlbyname("hw.l2cachesize", &l2, &sz, NULL, 0) != 0) l2 = 0;
-	
+
 	CpuCacheDomain dom;
 	if(l3 > 0) {
 		dom.l3Size = (size_t)l3;

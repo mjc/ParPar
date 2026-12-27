@@ -208,51 +208,116 @@ static void run_test(struct testProps test IF_LIBUV(, std::function<void()> cb))
 	// TODO: test re-using PAR2 for multiple passes
 }
 
+static void assert_eq_u(const char* name, unsigned actual, unsigned expected) {
+	if(actual != expected) {
+		std::cerr << "L3 batch sizing test (" << name << "): expected " << expected << ", got " << actual << std::endl;
+		exit(1);
+	}
+}
+
 static void test_l3_batch_sizing() {
-	size_t l2 = 0, l3 = 0;
-	detect_cpu_cache_sizes(l2, l3);
-	if(l3 < 1024 * 1024) return; // skip sizing assertions when L3 is undetectable or tiny
-	
-	// Choose a slice size where 4 outputs fit inside l3/2, but 2*12*slice exceeds l3/2
-	size_t sliceSize = (l3 / 8) & ~(size_t)4095;
-	if(sliceSize < 4096) return;
-	
-	// 1. Auto batch size shrinks when memProcessing <= l3/2 and restores when memProcessing > l3/2
+	const size_t KiB = 1024;
+	const size_t MiB = 1024 * 1024;
+
+	// 1. Pure deterministic heuristic tests (host-independent)
+	assert_eq_u("l3=0 fallback", PAR2ProcCPU::calcAutoInputBatchSize(12, 6, 1024 * KiB, 8, 2, 0), 12);
+	// 16 MiB L3, Affine AVX-512 (ideal=6)
+	assert_eq_u("16M 512K o=8",  PAR2ProcCPU::calcAutoInputBatchSize(12, 6,  512 * KiB,  8, 2, 16 * MiB), 6);
+	assert_eq_u("16M 1M o=8",    PAR2ProcCPU::calcAutoInputBatchSize(12, 6, 1024 * KiB,  8, 2, 16 * MiB), 3);
+	assert_eq_u("16M 2M o=8",    PAR2ProcCPU::calcAutoInputBatchSize(12, 6, 2048 * KiB,  8, 2, 16 * MiB), 12);
+	assert_eq_u("16M 1M o=32",   PAR2ProcCPU::calcAutoInputBatchSize(12, 6, 1024 * KiB, 32, 2, 16 * MiB), 12);
+	// 32 MiB L3, Xor-Jit AVX2 (ideal=1)
+	assert_eq_u("32M 512K o=8",  PAR2ProcCPU::calcAutoInputBatchSize(12, 1,  512 * KiB,  8, 2, 32 * MiB), 12);
+	assert_eq_u("32M 1M o=8",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 1024 * KiB,  8, 2, 32 * MiB), 8);
+	assert_eq_u("32M 2M o=8",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 2048 * KiB,  8, 2, 32 * MiB), 4);
+	assert_eq_u("32M 4M o=8",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 4096 * KiB,  8, 2, 32 * MiB), 12);
+	assert_eq_u("32M 2M o=32",   PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 2048 * KiB, 32, 2, 32 * MiB), 12);
+	// 96 MiB X3D L3
+	assert_eq_u("96M 2M o=8",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 2048 * KiB,  8, 2, 96 * MiB), 12);
+	assert_eq_u("96M 4M o=8",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 4096 * KiB,  8, 2, 96 * MiB), 6);
+	// Staging count variations & maxB < 2 fallback (do not shrink when 2 inputs cannot fit)
+	assert_eq_u("16M 1M stg=1",  PAR2ProcCPU::calcAutoInputBatchSize(12, 6, 1024 * KiB,  8, 1, 16 * MiB), 6);
+	assert_eq_u("16M 1M stg=4",  PAR2ProcCPU::calcAutoInputBatchSize(12, 6, 1024 * KiB,  8, 4, 16 * MiB), 2);
+	assert_eq_u("16M 8M o=1",    PAR2ProcCPU::calcAutoInputBatchSize(12, 6, 8192 * KiB,  1, 2, 16 * MiB), 12);
+	// Explicit minBatch floor respected
+	assert_eq_u("minBatch=6",    PAR2ProcCPU::calcAutoInputBatchSize(12, 6, 1024 * KiB,  8, 2, 16 * MiB, 6), 6);
+	// Overflow safety
+	assert_eq_u("huge outputs",  PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 1024 * KiB, 65535, 2, 32 * MiB), 12);
+	assert_eq_u("huge slice",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, (~(size_t)0) >> 1, 1, 2, 32 * MiB), 12);
+
+	// 2. Bounded controller lifecycle tests (uses synthetic 1 MiB L3 and 64 KiB slice so RAM < 2 MiB on all hosts)
+	const size_t sliceSize = 64 * KiB;
+	const size_t synthL3 = 1024 * KiB; // halfL3 = 512 KiB -> 4 outputs = 256 KiB <= 512 KiB; maxB = 512K/(2*64K) = 4
 	{
 		PAR2ProcCPU cpu(IF_LIBUV(loop,) 2);
+		cpu.setL3CacheSize(synthL3);
 		cpu.setSliceSize(sliceSize);
 		if(!cpu.init(GF16_AUTO, 0)) {
 			std::cerr << "L3 batch sizing test: init failed" << std::endl;
 			exit(1);
 		}
 		unsigned defaultBatch = cpu.getInputBatchSize();
-		
+		unsigned expectedShrunk = PAR2ProcCPU::calcAutoInputBatchSize(
+			defaultBatch, PAR2ProcCPU::info(GF16_AUTO).idealInputMultiple, sliceSize, 4, 2, synthL3
+		);
+
 		std::vector<uint16_t> smallOuts(4, 1);
 		if(!cpu.setRecoverySlices(smallOuts.size(), smallOuts.data())) {
 			std::cerr << "L3 batch sizing test: setRecoverySlices(small) failed" << std::endl;
 			exit(1);
 		}
-		unsigned shrunkBatch = cpu.getInputBatchSize();
-		if(shrunkBatch >= defaultBatch || shrunkBatch < 2) {
-			std::cerr << "L3 batch sizing test: expected shrunk batch in [2, " << defaultBatch << "), got " << shrunkBatch << std::endl;
+		assert_eq_u("auto shrink", cpu.getInputBatchSize(), expectedShrunk);
+
+		// Explicit minInBatchSize is respected on subsequent shrink
+		cpu.setMinInputBatchSize(defaultBatch);
+		if(!cpu.setRecoverySlices(smallOuts.size(), smallOuts.data())) {
+			std::cerr << "L3 batch sizing test: setRecoverySlices(minBatch) failed" << std::endl;
 			exit(1);
 		}
-		
-		// Exceeding l3/2 outputs must restore defaultBatch so DRAM-bound passes do not regress
-		unsigned manyOutCount = (unsigned)(l3 / sliceSize) + 2;
-		std::vector<uint16_t> manyOuts(manyOutCount, 1);
+		assert_eq_u("explicit min preserved", cpu.getInputBatchSize(), defaultBatch);
+		cpu.setMinInputBatchSize(0);
+
+		// Exceeding L3/2 outputs must restore defaultBatch
+		std::vector<uint16_t> manyOuts(16, 1); // 16 * 64K = 1024K > 512K
 		cpu.freeProcessingMem();
 		if(!cpu.setRecoverySlices(manyOuts.size(), manyOuts.data())) {
 			std::cerr << "L3 batch sizing test: setRecoverySlices(many) failed" << std::endl;
 			exit(1);
 		}
-		if(cpu.getInputBatchSize() != defaultBatch) {
-			std::cerr << "L3 batch sizing test: expected default batch " << defaultBatch << " for DRAM-bound outputs, got " << cpu.getInputBatchSize() << std::endl;
+		assert_eq_u("restore default on high outputs", cpu.getInputBatchSize(), defaultBatch);
+
+		// setCurrentSliceSize shrink back into L3/2 updates auto batch size
+		cpu.freeProcessingMem();
+		if(!cpu.setRecoverySlices(smallOuts.size(), smallOuts.data())) {
+			std::cerr << "L3 batch sizing test: setRecoverySlices(small 2) failed" << std::endl;
 			exit(1);
 		}
-		
+		assert_eq_u("re-shrink", cpu.getInputBatchSize(), expectedShrunk);
+		if(!cpu.setCurrentSliceSize(sliceSize / 4)) { // 16 KiB -> maxB = 512K/(2*16K) = 16 -> defaultBatch
+			std::cerr << "L3 batch sizing test: setCurrentSliceSize(shrink) failed" << std::endl;
+			exit(1);
+		}
+		assert_eq_u("setCurrentSliceSize restores default", cpu.getInputBatchSize(), defaultBatch);
+		if(!cpu.setCurrentSliceSize(sliceSize)) {
+			std::cerr << "L3 batch sizing test: setCurrentSliceSize(regrow) failed" << std::endl;
+			exit(1);
+		}
+		assert_eq_u("setCurrentSliceSize re-shrinks", cpu.getInputBatchSize(), expectedShrunk);
+
+		// setMaxInputBatchSize caps auto default
+		PAR2ProcCPU cpuCapped(IF_LIBUV(loop,) 2);
+		cpuCapped.setL3CacheSize(0);
+		cpuCapped.setMaxInputBatchSize(5);
+		cpuCapped.setSliceSize(sliceSize);
+		if(!cpuCapped.init(GF16_AUTO, 0)) {
+			std::cerr << "L3 batch sizing test: capped init failed" << std::endl;
+			exit(1);
+		}
+		assert_eq_u("maxInputBatchSize cap", cpuCapped.getInputBatchSize(), 5);
+
 		// Explicit inputGrouping must never be overridden
 		PAR2ProcCPU cpuExplicit(IF_LIBUV(loop,) 2);
+		cpuExplicit.setL3CacheSize(synthL3);
 		cpuExplicit.setSliceSize(sliceSize);
 		if(!cpuExplicit.init(GF16_AUTO, 12)) {
 			std::cerr << "L3 batch sizing test: explicit init failed" << std::endl;
@@ -262,37 +327,38 @@ static void test_l3_batch_sizing() {
 			std::cerr << "L3 batch sizing test: explicit setRecoverySlices failed" << std::endl;
 			exit(1);
 		}
-		if(cpuExplicit.getInputBatchSize() != 12) {
-			std::cerr << "L3 batch sizing test: explicit batch 12 was overridden to " << cpuExplicit.getInputBatchSize() << std::endl;
-			exit(1);
-		}
-		
+		assert_eq_u("explicit batch preserved", cpuExplicit.getInputBatchSize(), 12);
+
 		cpu.deinit();
+		cpuCapped.deinit();
 		cpuExplicit.deinit();
 #ifdef USE_LIBUV
 		uv_run(loop, UV_RUN_DEFAULT);
 #endif
 	}
-	
-	// 2. End-to-end correctness check with L3-shrunk auto batch size
+
+	// 3. End-to-end correctness check with odd input count (7) verifying every output across a partial final batch
 	{
-		const unsigned numIn = 6, numOut = 4;
+		const unsigned numIn = 7, numOut = 4;
 		std::vector<std::vector<uint16_t>> inBufs(numIn, std::vector<uint16_t>(sliceSize / 2));
 		std::vector<std::vector<uint16_t>> outBufs(numOut, std::vector<uint16_t>(sliceSize / 2, 0));
-		std::vector<uint16_t> refOut(sliceSize / 2, 0);
+		std::vector<std::vector<uint16_t>> refOuts(numOut, std::vector<uint16_t>(sliceSize / 2, 0));
 		for(unsigned r = 0; r < numIn; r++) {
 			for(size_t i = 0; i < sliceSize / 2; i++)
 				inBufs[r][i] = (uint16_t)((r * 131 + i * 17 + 7) & 0xffff);
 		}
 		uint16_t outs[numOut] = {0, 1, 5, 19};
-		for(unsigned r = 0; r < numIn; r++) {
-			uint16_t coeff = gfmat_coeff(r, outs[2]);
-			for(size_t i = 0; i < sliceSize / 2; i++)
-				refOut[i] ^= gf16_mul_le(inBufs[r][i], coeff);
+		for(unsigned o = 0; o < numOut; o++) {
+			for(unsigned r = 0; r < numIn; r++) {
+				uint16_t coeff = gfmat_coeff(r, outs[o]);
+				for(size_t i = 0; i < sliceSize / 2; i++)
+					refOuts[o][i] ^= gf16_mul_le(inBufs[r][i], coeff);
+			}
 		}
-		
+
 		PAR2Proc proc;
 		PAR2ProcCPU cpu(IF_LIBUV(loop,) 2);
+		cpu.setL3CacheSize(synthL3);
 		std::vector<struct PAR2ProcBackendAlloc> backends{{&cpu, 0, sliceSize}};
 #ifdef USE_LIBUV
 		unsigned curIn = 0;
@@ -350,9 +416,11 @@ static void test_l3_batch_sizing() {
 		}
 		proc.deinit();
 #endif
-		if(memcmp(outBufs[2].data(), refOut.data(), sliceSize) != 0) {
-			std::cerr << "L3 batch sizing test: output mismatch" << std::endl;
-			exit(1);
+		for(unsigned o = 0; o < numOut; o++) {
+			if(memcmp(outBufs[o].data(), refOuts[o].data(), sliceSize) != 0) {
+				std::cerr << "L3 batch sizing test: output " << o << " mismatch" << std::endl;
+				exit(1);
+			}
 		}
 	}
 }
