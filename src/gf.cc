@@ -716,7 +716,9 @@ protected:
 			self->par2.discardOutput();
 		
 		CallbackWrapper* cb = new CallbackWrapper(ISOLATE Local<Function>::Cast(args[0]));
-		self->par2.endInput([cb, self]() {
+		const bool retainInput = args.Length() > 1 && args[1]->IsTrue();
+		self->par2.endInput([cb, self, retainInput]() {
+			if(!retainInput) self->par2.freeInputMem();
 			self->isRunning = false;
 			self->hasOutput = true;
 			self->pendingDiscardOutput = true;

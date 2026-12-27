@@ -936,7 +936,9 @@ var inputFiles = argv._;
 									process.stderr.write('\n' + cliFormat('4', cpuName) + '\n')
 									process.stderr.write('  Multiply method : ' + cliFormat('1', process_info.method_desc) + ' with ' + sizeDisp(process_info.chunk_size) + ' loop tiling, ' + pluralDisp(process_info.threads, 'thread') + '\n');
 									process.stderr.write('  Input batching  : ' + pluralDisp(process_info.staging_size, 'chunk') + ', ' + pluralDisp(process_info.staging_count, 'batch', 'es') + '\n');
-									var transMem = Math.max(g.opts.recDataSize * g._chunkSize, process_info.slice_mem * g.procInStagingBufferCount);
+									var outputMem = Math.min(g.opts.recDataSize, process_info.num_output_slices) * g._chunkSize;
+									var inputMem = process_info.slice_mem * g.procInStagingBufferCount;
+									var transMem = g.retainInput ? inputMem + outputMem : Math.max(inputMem, outputMem);
 									process.stderr.write('  Memory Usage    : ' + sizeDisp(process_info.slice_mem * process_info.num_output_slices + transMem) + ' (' + pluralDisp(process_info.num_output_slices, '* ' + sizeDisp(process_info.slice_mem) + ' chunk') + ' + ' + sizeDisp(transMem) + ' transfer buffer)\n');
 								} else {
 									process.stderr.write('Transfer Buffer   : ' + sizeDisp(g.opts.recDataSize * g._chunkSize) + '\n');

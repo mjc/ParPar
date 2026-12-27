@@ -203,8 +203,52 @@ static void run_test(struct testProps test IF_LIBUV(, std::function<void()> cb))
 	}
 	
 	addInputCb(0);
-	
-	// TODO: test re-using PAR2 for multiple passes
+}
+
+// Exercise reuse, input-only release, explicit teardown of processing memory,
+// and resizing, all with the same controller and a different input each pass.
+static void test_cpu_staging() {
+	PAR2ProcCPU cpu{IF_LIBUV(loop)};
+	PAR2Proc proc;
+	const uint16_t exponent = 0;
+	auto check = [](bool ok) {
+		if(!ok) {
+			std::cerr << "CPU staging reuse failed" << std::endl;
+			exit(1);
+		}
+	};
+	check(proc.init(4096, {{&cpu, 0, 4096}} IF_LIBUV(, nullptr)));
+	cpu.setNumThreads(2);
+	check(cpu.init(GF16_AUTO));
+	const size_t sizes[] = {4096, 4096, 2048, 4096, 8192};
+	unsigned pass = 0;
+	for(size_t size : sizes) {
+		proc.discardOutput();
+		check(proc.setCurrentSliceSize(size));
+		check(proc.setRecoverySlices(1, &exponent));
+#ifdef USE_LIBUV
+		bool done = false;
+		check(proc.addInput(src[pass], size, (uint16_t)pass, false, nullptr));
+		proc.endInput([&]() { done = true; });
+		while(!done) uv_run(loop, UV_RUN_ONCE);
+#else
+		proc.addInput(src[pass], size, (uint16_t)pass).wait();
+		proc.endInput().wait();
+#endif
+		if(pass == 1) proc.freeInputMem();
+#ifdef USE_LIBUV
+		done = false;
+		proc.getOutput(0, dst[0], [&](bool valid) { check(valid); done = true; });
+		while(!done) uv_run(loop, UV_RUN_ONCE);
+#else
+		check(proc.getOutput(0, dst[0]).get());
+#endif
+		check(!memcmp(src[pass], dst[0], size));
+		if(pass == 2) proc.freeProcessingMem();
+		pass++;
+	}
+	proc.deinit();
+	IF_LIBUV(uv_run(loop, UV_RUN_DEFAULT);)
 }
 
 static void verify_domain_plan(const char* label, const std::vector<PAR2ProcCPUDomainSlice>& plan, size_t expectedDomains, size_t sliceOffset, size_t sliceSize, int totalThreads, size_t minPerDomain) {
@@ -1203,6 +1247,8 @@ int real_main(int argc, char** argv) {
 	uv_loop_init(loop);
 #endif
 	
+	if(useCpu) test_cpu_staging();
+
 	// create queue of tests
 	std::queue<struct testProps> tests;
 	const std::vector<size_t> sliceSizes{2, REGION_SIZE-2, REGION_SIZE};

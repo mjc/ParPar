@@ -260,13 +260,12 @@ bool PAR2ProcCPU::setCurrentSliceSize(size_t newSliceSize) {
 		// need to upsize allocation
 		sliceSize = currentSliceSize;
 		alignedSliceSize = alignedCurrentSliceSize;
+		bool needOutput = memProcessing && !outputExponents.empty();
+		freeProcessingMem();
 		ret = reallocMemInput();
-		if(memProcessing) {
-			freeProcessingMem();
-			if(!outputExponents.empty()) {
-				ALIGN_ALLOC(memProcessing, outputExponents.size() * alignedSliceSize, alignment);
-				if(!memProcessing) ret = false;
-			}
+		if(needOutput) {
+			ALIGN_ALLOC(memProcessing, outputExponents.size() * alignedSliceSize, alignment);
+			if(!memProcessing) ret = false;
 		}
 	}
 	calcChunkSize();
@@ -398,6 +397,7 @@ bool PAR2ProcCPU::setRecoverySlices(unsigned numSlices, const uint16_t* exponent
 }
 
 void PAR2ProcCPU::freeProcessingMem() {
+	freeInputMem();
 	if(memProcessing) {
 		ALIGN_FREE(memProcessing);
 		memProcessing = NULL;
@@ -415,8 +415,6 @@ void PAR2ProcCPU::_deinit() {
 		worker->join();
 	
 	for(auto& area : staging) {
-		if(area.src) ALIGN_FREE(area.src);
-		area.src = nullptr;
 		area.procCoeffs.clear();
 		area.computeReqs.clear();
 	}
@@ -943,7 +941,10 @@ void PAR2ProcCPU::processing_finished() {
 #if defined(USE_LIBUV) || defined(DEBUG_STAT_THREAD_EMPTY)
 	endSignalled = false;
 #endif
-	// free memInput so that output fetching can use some of it
+	// Reuse staging on the next pass unless the caller needs it for output.
+}
+
+void PAR2ProcCPU::freeInputMem() {
 	for(auto& area : staging) {
 		if(area.src) ALIGN_FREE(area.src);
 		area.src = nullptr;
