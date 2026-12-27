@@ -1014,6 +1014,9 @@ static void run_cpu_multipass_test(bool splitTwoBackends) {
 		allocs.push_back({cpu0, 0, fullSlice});
 	}
 
+#ifdef USE_LIBUV
+	unsigned completions[numPasses][numInputs] = {};
+#endif
 	unsigned pass = 0;
 	unsigned input = 0;
 	bool done = false;
@@ -1032,6 +1035,10 @@ static void run_cpu_multipass_test(bool splitTwoBackends) {
 	};
 
 	auto finishPass = [&]() {
+#ifdef USE_LIBUV
+		for(unsigned i = 0; i < numInputs; i++)
+			test_require(completions[pass][i] == (dummySchedule[pass] ? 0u : 1u), "one callback per transferred input");
+#endif
 		if(dummySchedule[pass]) {
 			par2->discardOutput();
 			if(++pass == numPasses) {
@@ -1074,7 +1081,9 @@ static void run_cpu_multipass_test(bool splitTwoBackends) {
 			bool added = dummySchedule[pass]
 				? par2->dummyInput(curSlice, inputIndicies[input])
 #ifdef USE_LIBUV
-				: par2->addInput(src[input], curSlice, inputIndicies[input], false, nullptr);
+				: par2->addInput(src[input], curSlice, inputIndicies[input], false, [&, pass, input]() {
+					test_require(++completions[pass][input] == 1, "duplicate input callback");
+				});
 #else
 				: (par2->addInput(src[input], curSlice, inputIndicies[input], false), true);
 #endif

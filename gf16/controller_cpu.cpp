@@ -432,7 +432,7 @@ PAR2ProcCPU::~PAR2ProcCPU() {
 }
 
 /** prepare **/
-struct transfer_data {
+struct PAR2ProcCPU::transfer_data {
 	bool finish; // false = prepare, true = finish
 	
 	void* dst;
@@ -517,8 +517,12 @@ void PAR2ProcCPU::transfer_slice(void* _parent, ThreadMessageQueue<void*>& q) {
 void PAR2ProcCPU::_notifySent(void* _req) {
 	auto data = static_cast<struct transfer_data*>(_req);
 	pendingInCallbacks--;
-	if(data->cbPrep && data->src) data->cbPrep();
-	delete data;
+	// A callback may immediately submit another input using this request.
+	PAR2ProcPlainCb cb;
+	cb.swap(data->cbPrep);
+	bool notify = data->src != nullptr;
+	freeInputTransfers.emplace_back(data);
+	if(notify && cb) cb();
 	
 	// handle possibility of _notifySent being called after the last _notifyProc
 	if(endSignalled && isEmpty() && progressCb) progressCb(0);
@@ -553,7 +557,14 @@ FUTURE_RETURN_T PAR2ProcCPU::_addInput(const void* buffer, size_t size, T inputN
 	if(!staging[0].src) reallocMemInput();
 	
 	set_coeffs(area, currentStagingInputs, inputNumOrCoeffs);
-	struct transfer_data* data = new struct transfer_data;
+	transfer_data* data;
+#ifdef USE_LIBUV
+	if(!freeInputTransfers.empty()) {
+		data = freeInputTransfers.back().release();
+		freeInputTransfers.pop_back();
+	} else
+#endif
+		data = new transfer_data;
 	data->finish = false;
 	data->src = buffer;
 	data->size = size;
