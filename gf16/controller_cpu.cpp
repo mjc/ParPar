@@ -39,15 +39,15 @@ void PAR2ProcCPU::setNumThreads(int threads) {
 	numThreads = threads;
 	if(!gf) return;
 	
-	int oldThreads = thWorkers.size();
+	int oldThreads = (int)thWorkers.size();
 	if(threads != oldThreads) {
 		for(int i=oldThreads-1; i>=threads; i--)
-			thWorkers[i].end();
+			thWorkers[i]->end();
 		thWorkers.resize(threads);
 		for(int i=oldThreads; i<threads; i++) {
-			thWorkers[i].lowPrio = true;
-			thWorkers[i].name = "gf_worker";
-			thWorkers[i].setCallback(PAR2ProcCPU::compute_worker, this);
+			thWorkers[i].reset(new MessageThread(PAR2ProcCPU::compute_worker, this));
+			thWorkers[i]->lowPrio = true;
+			thWorkers[i]->name = "gf_worker";
 		}
 	}
 	
@@ -55,11 +55,11 @@ void PAR2ProcCPU::setNumThreads(int threads) {
 	int oldTransfer = (int)transferThreads.size();
 	if(wantedTransfer != oldTransfer) {
 		for(int i=oldTransfer-1; i>=wantedTransfer; i--)
-			transferThreads[i].end();
+			transferThreads[i]->end();
 		transferThreads.resize(wantedTransfer);
 		for(int i=oldTransfer; i<wantedTransfer; i++) {
-			transferThreads[i].name = "gf_transfer";
-			transferThreads[i].setCallback(PAR2ProcCPU::transfer_slice, this);
+			transferThreads[i].reset(new MessageThread(PAR2ProcCPU::transfer_slice, this));
+			transferThreads[i]->name = "gf_transfer";
 		}
 	}
 	
@@ -196,14 +196,14 @@ void PAR2ProcCPU::freeProcessingMem() {
 }
 void PAR2ProcCPU::_deinit() {
 	for(auto& t : transferThreads)
-		t.end();
+		t->end();
 	for(auto& t : transferThreads)
-		t.join();
+		t->join();
 	for(auto& worker : thWorkers)
-		worker.end();
+		worker->end();
 	// wait for workers to clean up before free'ing more memory
 	for(auto& worker : thWorkers)
-		worker.join();
+		worker->join();
 	
 	for(auto& area : staging) {
 		if(area.src) ALIGN_FREE(area.src);
@@ -376,7 +376,7 @@ FUTURE_RETURN_T PAR2ProcCPU::_addInput(const void* buffer, size_t size, T inputN
 	
 	IF_LIBUV(pendingInCallbacks++);
 	IF_NOT_LIBUV(auto future = data->promPrep.get_future());
-	transferThreads[transferRR++ % transferThreads.size()].send(data);
+	transferThreads[transferRR++ % transferThreads.size()]->send(data);
 	
 	IF_NOT_LIBUV(return future);
 }
@@ -390,19 +390,35 @@ void PAR2ProcCPU::dummyInput(uint16_t inputNum, bool flush) {
 	set_coeffs(area, currentStagingInputs, inputNum);
 	currentStagingInputs++;
 	
-	if(flush || currentStagingInputs == inputBatchSize || (
+	bool submit = (flush || currentStagingInputs == inputBatchSize || (
 		stagingActiveCount_get() == 0 && staging.size() > 1 && currentStagingInputs >= minInBatchSize
-	)) {
+	));
+
+	unsigned count = currentStagingInputs;
+	if(submit) {
 		stagingActiveCount_inc();
 		area.setIsActive(true); // lock this buffer until processing is complete
 		statBatchesStarted++;
-		
-		run_kernel(currentStagingArea, currentStagingInputs);
-		
 		currentStagingInputs = 0;
 		if(++currentStagingArea == staging.size())
 			currentStagingArea = 0;
 	}
+
+	bool ready = false;
+	{
+		std::lock_guard<std::mutex> lk(submitMu);
+		area.prepDone++;
+		if(submit) {
+			area.prepTarget = count;
+			area.batchSeq = nextBatchSeq++;
+		}
+		if(area.prepTarget && area.prepDone == area.prepTarget) {
+			area.prepReady = true;
+			ready = true;
+		}
+	}
+	if(ready)
+		drainReadyBatches();
 }
 
 bool PAR2ProcCPU::fillInput(const void* buffer) {
@@ -491,7 +507,7 @@ FUTURE_RETURN_BOOL_T PAR2ProcCPU::getOutput(unsigned index, void* output  IF_LIB
 #else
 	auto future = data->promOut.get_future();
 #endif
-	transferThreads[transferRR++ % transferThreads.size()].send(data);
+	transferThreads[transferRR++ % transferThreads.size()]->send(data);
 	
 	IF_NOT_LIBUV(return future);
 }
@@ -649,7 +665,7 @@ void PAR2ProcCPU::run_kernel(unsigned inBuf, unsigned numInputs) {
 				
 				outputIdx += req->numOutputs;
 				if(tc == threadsPerChunk-1) assert(outputIdx == outputExponents.size());
-				thWorkers[thread].send(req);
+				thWorkers[thread]->send(req);
 				thread++;
 			}
 		}
@@ -668,7 +684,7 @@ void PAR2ProcCPU::run_kernel(unsigned inBuf, unsigned numInputs) {
 			req->numChunks = fullChunksPerThread;
 			req->output = static_cast<char*>(memProcessing) + sliceOffset*outputExponents.size();
 			
-			thWorkers[thread].send(req);
+			thWorkers[thread]->send(req);
 			chunk += fullChunksPerThread;
 		}
 	}

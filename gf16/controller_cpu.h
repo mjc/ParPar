@@ -30,7 +30,7 @@ private:
 	size_t alignedCurrentSliceSize; // memory used for current slice chunk (<=alignedSliceSize)
 	
 	int numThreads;
-	std::vector<MessageThread> thWorkers; // main processing worker threads
+	std::vector<std::unique_ptr<MessageThread>> thWorkers; // main processing worker threads
 	
 	Galois16Mul* gf;
 	size_t chunkLen; // loop tiling size
@@ -45,7 +45,7 @@ private:
 	
 	void calcChunkSize();
 	
-	std::vector<MessageThread> transferThreads;
+	std::vector<std::unique_ptr<MessageThread>> transferThreads;
 	unsigned transferRR;
 	std::mutex submitMu;
 	uint64_t nextBatchSeq;
