@@ -19,7 +19,7 @@ PAR2ProcCPUStaging::~PAR2ProcCPUStaging() {
 
 /** initialization **/
 PAR2ProcCPU::PAR2ProcCPU(IF_LIBUV(uv_loop_t* _loop,) int stagingAreas)
-: IPAR2ProcBackend(IF_LIBUV(_loop)), sliceSize(0), numThreads(0), gf(NULL), staging(stagingAreas), autoInputBatchSize(true), explicitMinInBatchSize(0), maxInputBatchSize(0), defaultInputBatchSize(12), domainL3Size(0), memProcessing(NULL), transferRR(0), nextBatchSeq(0), nextSubmitSeq(0), kernelSubmitting(false) {
+: IPAR2ProcBackend(IF_LIBUV(_loop)), sliceSize(0), numThreads(0), gf(NULL), targetChunkLen(0), chunkLen(0), staging(stagingAreas), autoInputBatchSize(true), explicitMinInBatchSize(0), maxInputBatchSize(0), defaultInputBatchSize(12), domainL3Size(0), memProcessing(NULL), transferRR(0), nextBatchSeq(0), nextSubmitSeq(0), kernelSubmitting(false) {
 	size_t ignoredL2 = 0;
 	detect_cpu_cache_sizes(ignoredL2, domainL3Size);
 	// default number of threads = number of CPUs available
@@ -30,33 +30,40 @@ PAR2ProcCPU::PAR2ProcCPU(IF_LIBUV(uv_loop_t* _loop,) int stagingAreas)
 #endif
 }
 
-void PAR2ProcCPU::setCpuAffinity(const std::vector<int>& cpus) {
+bool PAR2ProcCPU::setCpuAffinity(const std::vector<int>& cpus) {
+	for(const auto& t : transferThreads)
+		if(t && t->isStarted()) return false;
+	for(const auto& w : thWorkers) {
+		if(w && w->isStarted())
+			return false;
+	}
 	cpuAffinity = cpus;
 	for(auto& t : transferThreads) if(t) t->cpuAffinity = cpus;
-	for(auto& w : thWorkers)
-		w->cpuAffinity = cpus;
+	for(auto& w : thWorkers) {
+		if(w) w->cpuAffinity = cpus;
+	}
+	return true;
 }
 
-std::vector<PAR2ProcCPUDomainSlice> PAR2ProcCPU::planDomainSlices(
+std::vector<PAR2ProcCPUDomainSlice> PAR2ProcCPU::planDomainSlicesForDomains(
+	const std::vector<CpuCacheDomain>& domains,
 	size_t sliceOffset, size_t sliceSize, int totalThreads, size_t minSlicePerDomain
 ) {
 	std::vector<PAR2ProcCPUDomainSlice> plan;
 	if(totalThreads <= 0)
 		totalThreads = hardware_concurrency();
-	
-	auto domains = detect_cpu_cache_domains();
 	if(domains.size() <= 1 || totalThreads < (int)domains.size())
 		return plan;
 	if(minSlicePerDomain > 0 && sliceSize / domains.size() < minSlicePerDomain)
 		return plan;
 	if(sliceSize < domains.size() * 2)
 		return plan;
-	
+
 	size_t totalWeight = 0;
 	for(const auto& d : domains)
 		totalWeight += d.cpus.empty() ? 1 : d.cpus.size();
 	if(!totalWeight) return plan;
-	
+
 	plan.resize(domains.size());
 	size_t pos = 0;
 	int assignedThreads = 0;
@@ -70,18 +77,20 @@ std::vector<PAR2ProcCPUDomainSlice> PAR2ProcCPU::planDomainSlices(
 		} else {
 			size_t remainingDomains = domains.size() - 1 - i;
 			size_t maxLen = sliceSize - pos - remainingDomains * 2;
-			len = (sliceSize * weight) / totalWeight;
+			len = (size_t)(((uint64_t)sliceSize * (uint64_t)weight) / (uint64_t)totalWeight);
 			if(len >= 4096) len &= ~(size_t)4095;
 			else len &= ~(size_t)1;
 			if(len < 2) len = 2;
 			if(len > maxLen) len = maxLen & ~(size_t)1;
-			
+
 			int maxThreads = totalThreads - assignedThreads - (int)remainingDomains;
-			domThreads = (int)((totalThreads * weight + totalWeight / 2) / totalWeight);
+			domThreads = (int)(((uint64_t)totalThreads * (uint64_t)weight + (uint64_t)(totalWeight / 2)) / (uint64_t)totalWeight);
 			if(domThreads < 1) domThreads = 1;
 			if(domThreads > maxThreads) domThreads = maxThreads;
 		}
 		if(domThreads < 1) domThreads = 1;
+		if(len < 2 || (minSlicePerDomain > 0 && len < minSlicePerDomain))
+			return std::vector<PAR2ProcCPUDomainSlice>();
 		plan[i].offset = sliceOffset + pos;
 		plan[i].size = len;
 		plan[i].threads = domThreads;
@@ -92,6 +101,17 @@ std::vector<PAR2ProcCPUDomainSlice> PAR2ProcCPU::planDomainSlices(
 		assignedThreads += domThreads;
 	}
 	return plan;
+}
+
+std::vector<PAR2ProcCPUDomainSlice> PAR2ProcCPU::planDomainSlices(
+	size_t sliceOffset, size_t sliceSize, int totalThreads, size_t minSlicePerDomain
+) {
+	if(totalThreads == 1 || sliceSize < 4)
+		return std::vector<PAR2ProcCPUDomainSlice>();
+	if(minSlicePerDomain > 0 && sliceSize / 2 < minSlicePerDomain)
+		return std::vector<PAR2ProcCPUDomainSlice>();
+	auto domains = detect_cpu_cache_domains();
+	return planDomainSlicesForDomains(domains, sliceOffset, sliceSize, totalThreads, minSlicePerDomain);
 }
 
 void PAR2ProcCPU::setSliceSize(size_t _sliceSize) {
@@ -141,7 +161,8 @@ bool PAR2ProcCPU::init(Galois16Methods method, unsigned _inputGrouping, size_t _
 	// TODO: accept & pass on hint info
 	gf = new Galois16Mul(method);
 	const Galois16MethodInfo& info = gf->info();
-	chunkLen = _chunkLen ? _chunkLen : info.idealChunkSize;
+	targetChunkLen = _chunkLen ? _chunkLen : info.idealChunkSize;
+	chunkLen = targetChunkLen;
 	alignment = info.alignment;
 	stride = info.stride;
 	autoInputBatchSize = (_inputGrouping == 0);
@@ -201,21 +222,27 @@ bool PAR2ProcCPU::reallocMemInput(unsigned batchSize) {
 }
 
 void PAR2ProcCPU::calcChunkSize() {
+	if(!currentSliceSize) {
+		chunkLen = targetChunkLen;
+		numChunks = 0;
+		return;
+	}
 	// split the slice evenly across threads
 	size_t targetThreadChunk = CEIL_DIV(alignedCurrentSliceSize, numThreads);
-	
+	size_t baseChunkLen = targetChunkLen ? targetChunkLen : chunkLen;
+
 	// if the per-thread size is much smaller than our target, scale it up and split by output as well
-	if(targetThreadChunk <= chunkLen/2) {
-		numChunks = ROUND_DIV(alignedCurrentSliceSize, chunkLen);
+	if(targetThreadChunk <= baseChunkLen/2) {
+		numChunks = ROUND_DIV(alignedCurrentSliceSize, baseChunkLen);
 		if(numChunks < 1) numChunks = 1;
 	} else {
-		numChunks = ROUND_DIV(targetThreadChunk, chunkLen);
+		numChunks = ROUND_DIV(targetThreadChunk, baseChunkLen);
 		if(numChunks < 1) numChunks = 1;
 		numChunks *= numThreads;
 	}
-	
+
 	chunkLen = gf->alignToStride(CEIL_DIV(alignedCurrentSliceSize, numChunks)); // we'll assume that input chunks are memory aligned here
-	
+
 	// fix up numChunks with actual number (since it may have changed from aligning/rounding)
 	numChunks = CEIL_DIV(alignedCurrentSliceSize, chunkLen);
 }

@@ -326,22 +326,49 @@ class MessageThread {
 		
 		if(!self->cpuAffinity.empty()) {
 			#if (defined(__linux) || defined(__linux__)) && defined(CPU_ZERO) && defined(CPU_SET)
-			cpu_set_t cpuset;
-			CPU_ZERO(&cpuset);
-			bool hasAny = false;
+			int maxCpu = -1;
 			for(int cpu : self->cpuAffinity) {
-				if(cpu >= 0 && cpu < CPU_SETSIZE) {
-					CPU_SET(cpu, &cpuset);
-					hasAny = true;
-				}
+				if(cpu > maxCpu) maxCpu = cpu;
 			}
-			if(hasAny)
-				pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
+			if(maxCpu >= 0) {
+				#ifdef CPU_ALLOC
+				int ncpus = maxCpu + 1;
+				if(ncpus < CPU_SETSIZE) ncpus = CPU_SETSIZE;
+				cpu_set_t* cpuset = CPU_ALLOC(ncpus);
+				if(cpuset) {
+					size_t sz = CPU_ALLOC_SIZE(ncpus);
+					CPU_ZERO_S(sz, cpuset);
+					bool hasAny = false;
+					for(int cpu : self->cpuAffinity) {
+						if(cpu >= 0 && cpu < ncpus) {
+							CPU_SET_S(cpu, sz, cpuset);
+							hasAny = true;
+						}
+					}
+					if(hasAny)
+						sched_setaffinity(0, sz, cpuset);
+					CPU_FREE(cpuset);
+				}
+				#else
+				cpu_set_t cpuset;
+				CPU_ZERO(&cpuset);
+				bool hasAny = false;
+				for(int cpu : self->cpuAffinity) {
+					if(cpu >= 0 && cpu < CPU_SETSIZE) {
+						CPU_SET(cpu, &cpuset);
+						hasAny = true;
+					}
+				}
+				if(hasAny)
+					sched_setaffinity(0, sizeof(cpu_set_t), &cpuset);
+				#endif
+			}
 			#elif defined(_WINDOWS) || defined(__WINDOWS__) || defined(_WIN32) || defined(_WIN64)
 			int group = self->cpuAffinity[0] / 64;
+			const int maskBits = (int)(sizeof(KAFFINITY) * 8);
 			KAFFINITY mask = 0;
 			for(int cpu : self->cpuAffinity) {
-				if(cpu >= 0 && cpu / 64 == group)
+				if(cpu >= 0 && cpu / 64 == group && (cpu % 64) < maskBits)
 					mask |= ((KAFFINITY)1 << (cpu % 64));
 			}
 			if(mask) {
@@ -420,6 +447,9 @@ public:
 		return *this;
 	}
 	
+	bool isStarted() const {
+		return threadCreated;
+	}
 	void start() {
 		if(threadActive) return;
 		threadActive = true;

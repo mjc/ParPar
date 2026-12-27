@@ -269,6 +269,7 @@ public:
 		bool useCpu = true;
 		int stagingAreas = 2;
 		int cpuMethod = GF16_AUTO;
+		int cpuThreads = -1;
 		unsigned cpuInputGrouping = 0, cpuInputMinGrouping = 0, cpuInputMaxGrouping = 0;
 		size_t cpuChunkLen = 0;
 		size_t cpuOffset = 0, cpuSliceSize = sliceSize;
@@ -286,6 +287,7 @@ public:
 				Local<Object> prop = ARG_TO_OBJ(args[1]);
 				ASSIGN_INT_VAL(prop, "method", cpuMethod, Int32)
 				// TODO: check validity of cpuMethod
+				ASSIGN_INT_VAL(prop, "threads", cpuThreads, Int32)
 				ASSIGN_INT_VAL(prop, "input_batchsize", cpuInputGrouping, Uint32)
 				if(cpuInputGrouping > 32768)
 					RETURN_ERROR("Input batchsize is invalid");
@@ -352,15 +354,11 @@ public:
 			RETURN_ERROR("At least the CPU or one OpenCL device must be enabled");
 		}
 		
-		GfProc *self = new GfProc(sliceSize, stagingAreas, cpuOffset, cpuSliceSize, useOcl, getCurrentLoop(ISOLATE 0));
+		GfProc *self = new GfProc(sliceSize, stagingAreas, cpuOffset, cpuSliceSize, cpuThreads, useOcl, getCurrentLoop(ISOLATE 0));
 		size_t usedSliceSize = 0;
-		if(useCpu) {
-			if(cpuInputMaxGrouping) for(auto& cpu : self->par2cpus) cpu->setMaxInputBatchSize(cpuInputMaxGrouping);
-			if(!self->init_cpu((Galois16Methods)cpuMethod, cpuInputGrouping, cpuChunkLen)) {
-				delete self;
-				RETURN_ERROR("Failed to allocate memory");
-			}
-			for(auto& cpu : self->par2cpus) cpu->setMinInputBatchSize(cpuInputMinGrouping);
+		if(useCpu && !self->init_cpu((Galois16Methods)cpuMethod, cpuInputGrouping, cpuChunkLen, cpuInputMinGrouping, cpuInputMaxGrouping)) {
+			delete self;
+			RETURN_ERROR("Failed to allocate memory");
 		}
 		int oclI = 0;
 		for(const auto& oclSpec : useOcl) {
@@ -398,6 +396,19 @@ private:
 	bool isClosed;
 	bool pendingDiscardOutput;
 	bool hasOutput;
+	uv_loop_t* uvLoop;
+	size_t allocSliceSize;
+	int allocStagingAreas;
+	size_t cpuAllocOffset;
+	size_t cpuAllocSliceSize;
+	Galois16Methods cpuInitMethod;
+	unsigned cpuInitInputGrouping;
+	unsigned cpuInitMinGrouping;
+	unsigned cpuInitMaxGrouping;
+	size_t cpuInitChunkLen;
+	std::vector<struct GfOclSpec> oclSpecs;
+	std::vector<uint16_t> savedExponents;
+	std::vector<std::pair<size_t, size_t>> cpuDomainRanges;
 	CallbackWrapper progressCb;
 	PAR2Proc par2;
 	std::vector<std::unique_ptr<PAR2ProcCPU>> par2cpus;
@@ -497,6 +508,7 @@ protected:
 		self->hasOutput = false; // probably can be retained, but we'll pretend not for consistency's sake
 		if(!self->par2.setRecoverySlices(outputs))
 			RETURN_ERROR("Failed to allocate memory");
+		self->savedExponents = std::move(outputs);
 		RETURN_UNDEF;
 	}
 	
@@ -513,11 +525,21 @@ protected:
 		if(args.Length() < 1)
 			RETURN_ERROR("Integer required");
 		int requested = ARG_TO_NUM(Int32, args[0]);
+		int effectiveTotal = requested <= 0 ? hardware_concurrency() : requested;
+		auto desiredPlan = PAR2ProcCPU::planDomainSlices(self->cpuAllocOffset, self->cpuAllocSliceSize, effectiveTotal);
+		size_t desiredCount = desiredPlan.size() > 1 ? desiredPlan.size() : 1;
+		if(desiredCount != self->par2cpus.size()) {
+			if(!self->rebuild_cpu_backends(effectiveTotal, desiredPlan))
+				RETURN_ERROR("Failed to allocate memory");
+			int actualTotal = 0;
+			for(const auto& cpu : self->par2cpus)
+				actualTotal += cpu->getNumThreads();
+			RETURN_VAL(Integer::New(ISOLATE actualTotal));
+		}
 		if(self->par2cpus.size() == 1) {
-			self->par2cpus[0]->setNumThreads(requested);
+			self->par2cpus[0]->setNumThreads(effectiveTotal);
 			RETURN_VAL(Integer::New(ISOLATE self->par2cpus[0]->getNumThreads()));
 		}
-		int total = requested <= 0 ? hardware_concurrency() : requested;
 		size_t totalWeight = 0;
 		for(const auto& cpu : self->par2cpus)
 			totalWeight += cpu->getCpuAffinity().empty() ? 1 : cpu->getCpuAffinity().size();
@@ -526,12 +548,12 @@ protected:
 		for(size_t i = 0; i < self->par2cpus.size(); i++) {
 			int t;
 			if(i + 1 == self->par2cpus.size()) {
-				t = total - assigned;
+				t = effectiveTotal - assigned;
 			} else {
 				size_t weight = self->par2cpus[i]->getCpuAffinity().empty() ? 1 : self->par2cpus[i]->getCpuAffinity().size();
 				int remaining = (int)(self->par2cpus.size() - 1 - i);
-				int maxT = total - assigned - remaining;
-				t = (int)((total * weight + totalWeight / 2) / totalWeight);
+				int maxT = effectiveTotal - assigned - remaining;
+				t = (int)(((uint64_t)effectiveTotal * (uint64_t)weight + (uint64_t)(totalWeight / 2)) / (uint64_t)totalWeight);
 				if(t < 1) t = 1;
 				if(t > maxT) t = maxT;
 			}
@@ -587,6 +609,20 @@ protected:
 			SET_OBJ(ret, "stride", Integer::New(ISOLATE primary->getStride()));
 			SET_OBJ(ret, "slice_mem", Number::New(ISOLATE totalSliceMem));
 			SET_OBJ(ret, "num_output_slices", Integer::New(ISOLATE primary->getNumRecoverySlices()));
+			if(self->par2cpus.size() > 1) {
+				Local<Array> domInfo = Array::New(ISOLATE self->par2cpus.size());
+				for(size_t i = 0; i < self->par2cpus.size(); i++) {
+					const auto& cpu = self->par2cpus[i];
+					Local<Object> dObj = NEW_OBJ(Object);
+					SET_OBJ(dObj, "offset", Number::New(ISOLATE self->cpuDomainRanges[i].first));
+					SET_OBJ(dObj, "size", Number::New(ISOLATE self->cpuDomainRanges[i].second));
+					SET_OBJ(dObj, "threads", Integer::New(ISOLATE cpu->getNumThreads()));
+					SET_OBJ(dObj, "chunk_size", Number::New(ISOLATE cpu->getChunkLen()));
+					SET_OBJ(dObj, "staging_size", Integer::New(ISOLATE cpu->getInputBatchSize()));
+					SET_ARR(domInfo, (uint32_t)i, dObj);
+				}
+				SET_OBJ(ret, "cpu_domains", domInfo);
+			}
 		}
 		if(!self->par2ocl.empty()) {
 			Local<Array> oclDevInfo = Array::New(ISOLATE self->par2ocl.size());
@@ -737,32 +773,47 @@ protected:
 		RETURN_UNDEF;
 	}
 	
-	explicit GfProc(size_t sliceSize, int stagingAreas, size_t cpuOffset, size_t cpuSliceSize, std::vector<struct GfOclSpec> useOcl, uv_loop_t* loop)
-	: ObjectWrap(), isRunning(false), isClosed(false), pendingDiscardOutput(true), hasOutput(false) {
+	explicit GfProc(size_t sliceSize, int stagingAreas, size_t cpuOffset, size_t cpuSliceSize, int cpuThreads, std::vector<struct GfOclSpec> useOcl, uv_loop_t* loop)
+	: ObjectWrap(), isRunning(false), isClosed(false), pendingDiscardOutput(true), hasOutput(false)
+	, uvLoop(loop), allocSliceSize(sliceSize), allocStagingAreas(stagingAreas), cpuAllocOffset(cpuOffset), cpuAllocSliceSize(cpuSliceSize)
+	, cpuInitMethod(GF16_AUTO), cpuInitInputGrouping(0), cpuInitMinGrouping(0), cpuInitMaxGrouping(0), cpuInitChunkLen(0), oclSpecs(useOcl) {
 		std::vector<struct PAR2ProcBackendAlloc> procs;
-		for(const auto& spec : useOcl) {
+		for(const auto& spec : oclSpecs) {
 			auto proc = new PAR2ProcOCL(loop, spec.platformId, spec.deviceId, stagingAreas);
 			par2ocl.push_back(std::unique_ptr<PAR2ProcOCL>(proc));
 			procs.push_back({static_cast<IPAR2ProcBackend*>(proc), spec.sliceOffset, spec.sliceSize});
 		}
 		if(cpuSliceSize) {
-			auto domainPlan = PAR2ProcCPU::planDomainSlices(cpuOffset, cpuSliceSize);
-			if(domainPlan.size() > 1) {
-				for(const auto& dom : domainPlan) {
-					auto proc = new PAR2ProcCPU(loop, stagingAreas);
-					proc->setNumThreads(dom.threads);
-					proc->setCpuAffinity(dom.cpus);
-					par2cpus.push_back(std::unique_ptr<PAR2ProcCPU>(proc));
-					procs.push_back({static_cast<IPAR2ProcBackend*>(proc), dom.offset, dom.size});
-				}
-			} else {
-				auto proc = new PAR2ProcCPU(loop, stagingAreas);
-				par2cpus.push_back(std::unique_ptr<PAR2ProcCPU>(proc));
-				procs.push_back({static_cast<IPAR2ProcBackend*>(proc), cpuOffset, cpuSliceSize});
-			}
+			auto domainPlan = PAR2ProcCPU::planDomainSlices(cpuOffset, cpuSliceSize, cpuThreads);
+			setup_cpu_backends(cpuThreads, domainPlan, procs);
 		}
+		init_par2(procs);
+	}
+
+	void setup_cpu_backends(int totalThreads, const std::vector<PAR2ProcCPUDomainSlice>& domainPlan, std::vector<struct PAR2ProcBackendAlloc>& procs) {
+		par2cpus.clear();
+		cpuDomainRanges.clear();
+		if(domainPlan.size() > 1) {
+			for(const auto& dom : domainPlan) {
+				auto proc = new PAR2ProcCPU(uvLoop, allocStagingAreas);
+				proc->setNumThreads(dom.threads);
+				proc->setCpuAffinity(dom.cpus);
+				par2cpus.push_back(std::unique_ptr<PAR2ProcCPU>(proc));
+				cpuDomainRanges.push_back({dom.offset, dom.size});
+				procs.push_back({static_cast<IPAR2ProcBackend*>(proc), dom.offset, dom.size});
+			}
+		} else {
+			auto proc = new PAR2ProcCPU(uvLoop, allocStagingAreas);
+			if(totalThreads > 0) proc->setNumThreads(totalThreads);
+			par2cpus.push_back(std::unique_ptr<PAR2ProcCPU>(proc));
+			cpuDomainRanges.push_back({cpuAllocOffset, cpuAllocSliceSize});
+			procs.push_back({static_cast<IPAR2ProcBackend*>(proc), cpuAllocOffset, cpuAllocSliceSize});
+		}
+	}
+
+	void init_par2(const std::vector<struct PAR2ProcBackendAlloc>& procs) {
 		// TODO: handle init returning false (currently, it can't)
-		par2.init(sliceSize, procs, [&](unsigned numInputs) {
+		par2.init(allocSliceSize, procs, [&](unsigned numInputs) {
 			if(progressCb.hasCallback) {
 #if NODE_VERSION_AT_LEAST(0, 11, 0)
 				HandleScope scope(progressCb.isolate);
@@ -774,11 +825,41 @@ protected:
 			}
 		});
 	}
-	
-	bool init_cpu(Galois16Methods method, unsigned inputGrouping, size_t chunkLen) {
+
+	bool rebuild_cpu_backends(int totalThreads, const std::vector<PAR2ProcCPUDomainSlice>& domainPlan) {
+		size_t prevSliceSize = par2.getCurrentSliceSize();
+		for(auto& cpu : par2cpus)
+			cpu->deinit();
+		std::vector<struct PAR2ProcBackendAlloc> procs;
+		for(size_t i = 0; i < par2ocl.size(); i++)
+			procs.push_back({static_cast<IPAR2ProcBackend*>(par2ocl[i].get()), oclSpecs[i].sliceOffset, oclSpecs[i].sliceSize});
+		setup_cpu_backends(totalThreads, domainPlan, procs);
+		init_par2(procs);
+		if(!init_cpu(cpuInitMethod, cpuInitInputGrouping, cpuInitChunkLen, cpuInitMinGrouping, cpuInitMaxGrouping))
+			return false;
+		if(prevSliceSize && prevSliceSize != allocSliceSize) {
+			if(!par2.setCurrentSliceSize(prevSliceSize))
+				return false;
+		}
+		if(!savedExponents.empty()) {
+			if(!par2.setRecoverySlices(savedExponents))
+				return false;
+		}
+		hasOutput = false;
+		return true;
+	}
+
+	bool init_cpu(Galois16Methods method, unsigned inputGrouping, size_t chunkLen, unsigned minGrouping, unsigned maxGrouping) {
+		cpuInitMethod = method;
+		cpuInitInputGrouping = inputGrouping;
+		cpuInitMinGrouping = minGrouping;
+		cpuInitMaxGrouping = maxGrouping;
+		cpuInitChunkLen = chunkLen;
 		for(auto& cpu : par2cpus) {
+			if(maxGrouping) cpu->setMaxInputBatchSize(maxGrouping);
 			if(!cpu->init(method, inputGrouping, chunkLen))
 				return false;
+			cpu->setMinInputBatchSize(minGrouping);
 		}
 		return true;
 	}

@@ -56,7 +56,7 @@ struct benchProps {
 	bool _isEmpty;
 };
 static int cpuThreads = 0;
-static bool useCpuDomains = true;
+static int cpuDomainMode = 1; // 0=single, 1=auto CCD-pinned, 2=unpinned split control
 
 
 // globals
@@ -259,12 +259,13 @@ static void run_bench(struct benchProps test) {
 	
 	if(test.hasCPU) {
 		size_t cpuSize = TEST_SIZE - test.oclSize;
-		auto domainPlan = useCpuDomains ? PAR2ProcCPU::planDomainSlices(test.oclSize, cpuSize, cpuThreads ? cpuThreads : -1) : std::vector<PAR2ProcCPUDomainSlice>();
+		auto domainPlan = (cpuDomainMode > 0) ? PAR2ProcCPU::planDomainSlices(test.oclSize, cpuSize, cpuThreads ? cpuThreads : -1) : std::vector<PAR2ProcCPUDomainSlice>();
 		if(domainPlan.size() > 1) {
 			for(const auto& dom : domainPlan) {
 				auto* cpu = new PAR2ProcCPU(IF_LIBUV(loop));
 				cpu->setNumThreads(dom.threads);
-				cpu->setCpuAffinity(dom.cpus);
+				if(cpuDomainMode == 1)
+					cpu->setCpuAffinity(dom.cpus);
 				par2cpus.push_back(cpu);
 				procs.push_back({cpu, dom.offset, dom.size});
 			}
@@ -343,7 +344,7 @@ static void run_bench(struct benchProps test) {
 
 
 static void show_help() {
-	std::cout << "bench-ctrl [-c] [-g[a|g]] [-p] [-r<rounds("<<NUM_TRIALS<<")>] [-z<test_sizeKB("<<(TEST_SIZE/1024)<<")>] [-s<sizeKB1,sizeKB2...>] [-d<seed>] [-i<inBlocks>] [-o<outBlocks>] [-m<method1,method2...>] [-M<oclMethod1,oclMethod2...>] [-t<threads>] [-b<inBatchSize>] [-N<0|1>]" << std::endl;
+	std::cout << "bench-ctrl [-c] [-g[a|g]] [-p] [-r<rounds("<<NUM_TRIALS<<")>] [-z<test_sizeKB("<<(TEST_SIZE/1024)<<")>] [-s<sizeKB1,sizeKB2...>] [-d<seed>] [-i<inBlocks>] [-o<outBlocks>] [-m<method1,method2...>] [-M<oclMethod1,oclMethod2...>] [-t<threads>] [-b<inBatchSize>] [-N<0|1|2>]" << std::endl;
 	// TODO: in grouping
 	// tile size (CPU), iters (GPU)
 	// out grouping (GPU)
@@ -403,7 +404,7 @@ int main(int argc, char** argv) {
 				cpuThreads = std::stoul(argv[i] + 2);
 			break;
 			case 'N':
-				useCpuDomains = std::stoul(argv[i] + 2) != 0;
+				cpuDomainMode = (int)std::stoul(argv[i] + 2);
 			break;
 			case 'b':
 				inBatches = {(unsigned)std::stoul(argv[i] + 2)};
