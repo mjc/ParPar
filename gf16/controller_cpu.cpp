@@ -226,9 +226,12 @@ unsigned PAR2ProcCPU::calcAutoInputBatchSize(
 	if((size_t)numOutputs > halfL3 / sliceSize)
 		return defaultBatch;
 
-	size_t maxB = (halfL3 / sliceSize) / stagingAreas;
-	// If even 2 staging slices will not fit in L3/2, keep defaultBatch rather than
-	// shrinking while still spilling staging to DRAM.
+	// Packing reads source data while workers consume the previous batch.
+	// Leave 1/8 of L3 free beyond the output and staging budgets. Using the
+	// entire cache for those buffers can make packing slower than full batches.
+	const size_t stagingBudget = (l3Size / 8) * 3;
+	size_t maxB = (stagingBudget / sliceSize) / stagingAreas;
+	// Keep the default if fewer than two inputs fit per staging area.
 	if(maxB < 2 || maxB >= defaultBatch)
 		return defaultBatch;
 
@@ -279,7 +282,7 @@ bool PAR2ProcCPU::setRecoverySlices(unsigned numSlices, const uint16_t* exponent
 	
 	if(!updateAutoInputBatchSize(numSlices))
 		return false;
-	
+
 	outputExponents.resize(numSlices, 1); // default to 1 to bypass output==0 add shortcut (if we're going with custom coeffs)
 	if(exponents)
 		memcpy(outputExponents.data(), exponents, numSlices * sizeof(uint16_t));

@@ -228,16 +228,21 @@ static void test_l3_batch_sizing() {
 	assert_eq_u("16M 1M o=32",   PAR2ProcCPU::calcAutoInputBatchSize(12, 6, 1024 * KiB, 32, 2, 16 * MiB), 12);
 	// 32 MiB L3, Xor-Jit AVX2 (ideal=1)
 	assert_eq_u("32M 512K o=8",  PAR2ProcCPU::calcAutoInputBatchSize(12, 1,  512 * KiB,  8, 2, 32 * MiB), 12);
-	assert_eq_u("32M 1M o=8",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 1024 * KiB,  8, 2, 32 * MiB), 8);
-	assert_eq_u("32M 2M o=8",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 2048 * KiB,  8, 2, 32 * MiB), 4);
+	assert_eq_u("32M 1M o=8",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 1024 * KiB,  8, 2, 32 * MiB), 6);
+	// Two four-input batches plus eight outputs would occupy all 32 MiB.
+	assert_eq_u("32M 2M o=8",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 2048 * KiB,  8, 2, 32 * MiB), 3);
+	assert_eq_u("32M 2M o=6",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 2048 * KiB,  6, 2, 32 * MiB), 3);
+	assert_eq_u("32M 2M o=9",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 2048 * KiB,  9, 2, 32 * MiB), 12);
+	assert_eq_u("32M 2M min=4",  PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 2048 * KiB,  8, 2, 32 * MiB, 4), 4);
 	assert_eq_u("32M 4M o=8",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 4096 * KiB,  8, 2, 32 * MiB), 12);
 	assert_eq_u("32M 2M o=32",   PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 2048 * KiB, 32, 2, 32 * MiB), 12);
 	// 96 MiB X3D L3
 	assert_eq_u("96M 2M o=8",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 2048 * KiB,  8, 2, 96 * MiB), 12);
-	assert_eq_u("96M 4M o=8",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 4096 * KiB,  8, 2, 96 * MiB), 6);
+	assert_eq_u("96M 4M o=8",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 4096 * KiB,  8, 2, 96 * MiB), 4);
 	// Staging count variations & maxB < 2 fallback (do not shrink when 2 inputs cannot fit)
 	assert_eq_u("16M 1M stg=1",  PAR2ProcCPU::calcAutoInputBatchSize(12, 6, 1024 * KiB,  8, 1, 16 * MiB), 6);
-	assert_eq_u("16M 1M stg=4",  PAR2ProcCPU::calcAutoInputBatchSize(12, 6, 1024 * KiB,  8, 4, 16 * MiB), 2);
+	assert_eq_u("16M 1M stg=3",  PAR2ProcCPU::calcAutoInputBatchSize(12, 6, 1024 * KiB,  8, 3, 16 * MiB), 2);
+	assert_eq_u("16M 1M stg=4",  PAR2ProcCPU::calcAutoInputBatchSize(12, 6, 1024 * KiB,  8, 4, 16 * MiB), 12);
 	assert_eq_u("16M 8M o=1",    PAR2ProcCPU::calcAutoInputBatchSize(12, 6, 8192 * KiB,  1, 2, 16 * MiB), 12);
 	// Explicit minBatch floor respected
 	assert_eq_u("minBatch=6",    PAR2ProcCPU::calcAutoInputBatchSize(12, 6, 1024 * KiB,  8, 2, 16 * MiB, 6), 6);
@@ -247,7 +252,7 @@ static void test_l3_batch_sizing() {
 
 	// 2. Bounded controller lifecycle tests (uses synthetic 1 MiB L3 and 64 KiB slice so RAM < 2 MiB on all hosts)
 	const size_t sliceSize = 64 * KiB;
-	const size_t synthL3 = 1024 * KiB; // halfL3 = 512 KiB -> 4 outputs = 256 KiB <= 512 KiB; maxB = 512K/(2*64K) = 4
+	const size_t synthL3 = 1024 * KiB; // 384 KiB of staging fits 3 inputs per area
 	{
 		PAR2ProcCPU cpu(IF_LIBUV(loop,) 2);
 		cpu.setL3CacheSize(synthL3);
@@ -293,7 +298,7 @@ static void test_l3_batch_sizing() {
 			exit(1);
 		}
 		assert_eq_u("re-shrink", cpu.getInputBatchSize(), expectedShrunk);
-		if(!cpu.setCurrentSliceSize(sliceSize / 4)) { // 16 KiB -> maxB = 512K/(2*16K) = 16 -> defaultBatch
+		if(!cpu.setCurrentSliceSize(sliceSize / 8)) { // 8 KiB -> 24 inputs per area
 			std::cerr << "L3 batch sizing test: setCurrentSliceSize(shrink) failed" << std::endl;
 			exit(1);
 		}
@@ -563,7 +568,7 @@ int real_main(int argc, char** argv) {
 	if(useCpu && !useOcl) {
 		test_l3_batch_sizing();
 	}
-	
+
 #ifdef USE_LIBUV
 	testRunner();
 	uv_run(loop, UV_RUN_DEFAULT);
