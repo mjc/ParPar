@@ -237,7 +237,8 @@ static void test_l3_batch_sizing() {
 	assert_eq_u("32M 4M o=8",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 4096 * KiB,  8, 2, 32 * MiB), 12);
 	assert_eq_u("32M 2M o=32",   PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 2048 * KiB, 32, 2, 32 * MiB), 12);
 	// 96 MiB X3D L3
-	assert_eq_u("96M 2M o=8",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 2048 * KiB,  8, 2, 96 * MiB), 12);
+	assert_eq_u("96M 1.5M o=8",  PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 1536 * KiB,  8, 2, 96 * MiB), 12);
+	assert_eq_u("96M 2M o=8",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 2048 * KiB,  8, 2, 96 * MiB), 9);
 	assert_eq_u("96M 4M o=8",    PAR2ProcCPU::calcAutoInputBatchSize(12, 1, 4096 * KiB,  8, 2, 96 * MiB), 4);
 	// Staging count variations & maxB < 2 fallback (do not shrink when 2 inputs cannot fit)
 	assert_eq_u("16M 1M stg=1",  PAR2ProcCPU::calcAutoInputBatchSize(12, 6, 1024 * KiB,  8, 1, 16 * MiB), 6);
