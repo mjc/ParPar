@@ -96,8 +96,8 @@ static inline size_t parse_cache_size_str(const char* s) {
 	return (size_t)(val * mult);
 }
 
-static inline bool parse_cpu_list(const char* s, std::vector<int>& cpus) {
-	cpus.clear();
+template<typename F>
+static inline bool for_each_cpu_range(const char* s, F visit) {
 	const char* p = s;
 	while(*p) {
 		while(*p == ' ' || *p == ',' || *p == '\t') p++;
@@ -117,10 +117,17 @@ static inline bool parse_cpu_list(const char* s, std::vector<int>& cpus) {
 		}
 		if(*p != '\0' && *p != ',' && *p != ' ' && *p != '\t') return false;
 		if((unsigned long)(b - a) > 65536UL) return false;
-		for(long c = a; c <= b; c++)
-			cpus.push_back((int)c);
+		visit((int)a, (int)b);
 	}
-	if(cpus.empty()) return false;
+	return true;
+}
+
+static inline bool parse_cpu_list(const char* s, std::vector<int>& cpus) {
+	cpus.clear();
+	if(!for_each_cpu_range(s, [&](int a, int b) {
+		for(int c = a; c <= b; c++)
+			cpus.push_back(c);
+	}) || cpus.empty()) return false;
 	std::sort(cpus.begin(), cpus.end());
 	cpus.erase(std::unique(cpus.begin(), cpus.end()), cpus.end());
 	return true;
@@ -128,39 +135,22 @@ static inline bool parse_cpu_list(const char* s, std::vector<int>& cpus) {
 
 static inline size_t count_cpu_list(const char* s) {
 	size_t count = 0;
-	const char* p = s;
-	while(*p) {
-		while(*p == ' ' || *p == ',' || *p == '\t') p++;
-		if(!*p) break;
-		errno = 0;
-		char* end = NULL;
-		long a = strtol(p, &end, 10);
-		if(errno == ERANGE || end == p || a < 0 || a > INT_MAX - 1) return 0;
-		p = end;
-		long b = a;
-		if(*p == '-') {
-			p++;
-			errno = 0;
-			b = strtol(p, &end, 10);
-			if(errno == ERANGE || end == p || b < a || b > INT_MAX - 1) return 0;
-			p = end;
-		}
-		if(*p != '\0' && *p != ',' && *p != ' ' && *p != '\t') return 0;
+	bool valid = for_each_cpu_range(s, [&](int a, int b) {
 		count += (size_t)(b - a) + 1;
-	}
-	return count;
+	});
+	return valid ? count : 0;
 }
 
-static inline bool read_cpu_cache_info(int cpuId, size_t& l2Size, size_t& llcSize, std::vector<int>* llcSharedCpus) {
+typedef char CpuListString[4096];
+
+static inline bool read_cpu_cache_info(int cpuId, size_t& l2Size, size_t& llcSize, CpuListString* llcSharedCpus) {
 	l2Size = 0;
 	llcSize = 0;
-	if(llcSharedCpus) llcSharedCpus->clear();
+	if(llcSharedCpus) (*llcSharedCpus)[0] = 0;
 	int bestLevel = 0;
-	size_t l2SharedSize = 0;
-	std::vector<int> l2SharedCpus;
+	int sharedIndex = -1;
 	char path[160];
 	char buf[4096];
-	char sharedBuf[4096];
 	for(int idx = 0; idx < 16; idx++) {
 		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/level", cpuId, idx);
 		if(!read_sysfs_line(path, buf, sizeof(buf))) {
@@ -177,37 +167,60 @@ static inline bool read_cpu_cache_info(int cpuId, size_t& l2Size, size_t& llcSiz
 		size_t sz = parse_cache_size_str(buf);
 		if(!sz) continue;
 
-		sharedBuf[0] = '\0';
-		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/shared_cpu_list", cpuId, idx);
-		bool hasShared = read_sysfs_line(path, sharedBuf, sizeof(sharedBuf));
-
 		if(level == 2) {
-			size_t nShared = hasShared ? count_cpu_list(sharedBuf) : 0;
+			snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/shared_cpu_list", cpuId, idx);
+			size_t nShared = read_sysfs_line(path, buf, sizeof(buf)) ? count_cpu_list(buf) : 0;
 			if(nShared > 0 && nShared <= 2) {
 				l2Size = sz;
-			} else if(nShared > 2 && sz >= 4 * 1024 * 1024) {
-				l2SharedSize = sz;
-				if(llcSharedCpus && hasShared) {
-					if(!parse_cpu_list(sharedBuf, l2SharedCpus))
-						l2SharedCpus.clear();
-				}
+			} else if(!bestLevel && nShared > 2 && sz >= 4 * 1024 * 1024) {
+				// Shared L2 is a fallback only when there is no higher cache.
+				llcSize = sz;
+				sharedIndex = idx;
 			}
 		}
 		if(level >= 3 && level >= bestLevel) {
 			bestLevel = level;
 			llcSize = sz;
-			if(llcSharedCpus) {
-				if(!hasShared || !parse_cpu_list(sharedBuf, *llcSharedCpus))
-					llcSharedCpus->clear();
-			}
+			sharedIndex = idx;
 		}
 	}
-	if(llcSize == 0 && l2SharedSize > 0) {
-		llcSize = l2SharedSize;
-		if(llcSharedCpus) *llcSharedCpus = std::move(l2SharedCpus);
+	if(llcSharedCpus && sharedIndex >= 0) {
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cache/index%d/shared_cpu_list", cpuId, sharedIndex);
+		if(!read_sysfs_line(path, *llcSharedCpus, sizeof(*llcSharedCpus)))
+			(*llcSharedCpus)[0] = 0;
 	}
 	return (l2Size > 0 || llcSize > 0);
 }
+
+# if defined(CPU_ZERO) && defined(CPU_ISSET) && defined(CPU_SETSIZE) && defined(CPU_CLR)
+static inline bool covers_affinity(const char* shared, cpu_set_t remaining) {
+	if(!for_each_cpu_range(shared, [&](int a, int b) {
+		for(int c = a; c <= b && c < CPU_SETSIZE; c++)
+			CPU_CLR(c, &remaining);
+	})) return false;
+	for(int c = 0; c < CPU_SETSIZE; c++)
+		if(CPU_ISSET(c, &remaining)) return false;
+	return true;
+}
+
+// Keep the common single-cache path allocation-free. Temporary allocations
+// during discovery can change whether malloc trims the freed staging buffers
+// between passes, forcing the next pass to fault the same pages back in.
+static inline bool single_cache_domain() {
+	cpu_set_t allowed;
+	CPU_ZERO(&allowed);
+	if(sched_getaffinity(0, sizeof(allowed), &allowed) != 0)
+		return false; // Full probe handles larger masks.
+	for(int cpu = 0; cpu < CPU_SETSIZE; cpu++) {
+		if(!CPU_ISSET(cpu, &allowed)) continue;
+		size_t l2, l3;
+		CpuListString shared;
+		return read_cpu_cache_info(cpu, l2, l3, &shared) && l3 &&
+			covers_affinity(shared, allowed);
+	}
+	return false;
+}
+# endif
 
 # if defined(CPU_ZERO) && defined(CPU_ISSET)
 struct LinuxAffinityMask {
@@ -315,11 +328,12 @@ static inline std::vector<CpuCacheDomain> detect_cpu_cache_domains() {
 
 	for(int cpu : onlineCpus) {
 		size_t l2 = 0, l3 = 0;
-		std::vector<int> shared;
-		if(!gf16_cpu_topology_detail::read_cpu_cache_info(cpu, l2, l3, &shared))
+		gf16_cpu_topology_detail::CpuListString list;
+		if(!gf16_cpu_topology_detail::read_cpu_cache_info(cpu, l2, l3, &list))
 			continue;
 		// Require complete sharing data; never invent artificial singleton domains.
-		if(!l3 || shared.empty())
+		std::vector<int> shared;
+		if(!l3 || !gf16_cpu_topology_detail::parse_cpu_list(list, shared))
 			return std::vector<CpuCacheDomain>();
 
 		std::vector<int> filtered;

@@ -259,12 +259,32 @@ static void test_multi_ccd_backends() {
 		exit(1);
 	}
 
+#if (defined(__linux) || defined(__linux__)) && defined(CPU_ZERO) && defined(CPU_ISSET) && defined(CPU_SETSIZE) && defined(CPU_CLR) && defined(CPU_SET)
+	// A restricted affinity mask can be a sparse subset of one shared cache.
+	cpu_set_t allowed;
+	CPU_ZERO(&allowed);
+	CPU_SET(1, &allowed);
+	CPU_SET(9, &allowed);
+	using gf16_cpu_topology_detail::covers_affinity;
+	if(!covers_affinity("0-3,8-11", allowed) || !covers_affinity("1,9", allowed) ||
+	   covers_affinity("0-7", allowed) || covers_affinity("1,1", allowed) ||
+	   covers_affinity("1,9,broken", allowed) || covers_affinity("", allowed)) {
+		std::cerr << "CCD plan test: incorrect cache coverage for sparse affinity" << std::endl;
+		exit(1);
+	}
+#endif
+
 	// 2. Host-scaled live domain check (safe for any number of host domains)
 	auto domains = detect_cpu_cache_domains();
 	if(domains.size() > 1) {
 		size_t hostSlice = domains.size() * 256 * 1024;
 		int hostThreads = (int)(domains.size() * 2);
 		auto plan = PAR2ProcCPU::planDomainSlices(0, hostSlice, hostThreads, 65536);
+		auto expected = PAR2ProcCPU::planDomainSlicesForDomains(domains, 0, hostSlice, hostThreads, 65536);
+		if(plan.size() != expected.size()) {
+			std::cerr << "CCD plan test: live domain count differs from full probe" << std::endl;
+			exit(1);
+		}
 		if(!plan.empty())
 			verify_domain_plan("live host", plan, domains.size(), 0, hostSlice, hostThreads, 65536);
 		if(!PAR2ProcCPU::planDomainSlices(0, 4096, hostThreads, 65536).empty() ||
@@ -812,7 +832,7 @@ int real_main(int argc, char** argv) {
 		test_multi_ccd_backends();
 		test_l3_batch_sizing();
 	}
-	
+
 #ifdef USE_LIBUV
 	testRunner();
 	uv_run(loop, UV_RUN_DEFAULT);

@@ -380,7 +380,7 @@ class MessageThread {
 			}
 			#endif
 		}
-		
+
 		self->cb(self->threadData, self->q);
 	}
 	

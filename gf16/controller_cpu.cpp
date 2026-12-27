@@ -110,6 +110,10 @@ std::vector<PAR2ProcCPUDomainSlice> PAR2ProcCPU::planDomainSlices(
 		return std::vector<PAR2ProcCPUDomainSlice>();
 	if(minSlicePerDomain > 0 && sliceSize / 2 < minSlicePerDomain)
 		return std::vector<PAR2ProcCPUDomainSlice>();
+#if (defined(__linux) || defined(__linux__)) && defined(CPU_ZERO) && defined(CPU_ISSET) && defined(CPU_SETSIZE) && defined(CPU_CLR)
+	if(gf16_cpu_topology_detail::single_cache_domain())
+		return std::vector<PAR2ProcCPUDomainSlice>();
+#endif
 	auto domains = detect_cpu_cache_domains();
 	return planDomainSlicesForDomains(domains, sliceOffset, sliceSize, totalThreads, minSlicePerDomain);
 }
