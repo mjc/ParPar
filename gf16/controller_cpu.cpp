@@ -6,6 +6,9 @@
 #ifndef MIN
 # define MIN(a, b) ((a)<(b) ? (a) : (b))
 #endif
+#ifndef MAX
+# define MAX(a, b) ((a)>(b) ? (a) : (b))
+#endif
 #define CEIL_DIV(a, b) (((a) + (b)-1) / (b))
 #define ROUND_DIV(a, b) (((a) + ((b)>>1)) / (b))
 
@@ -15,11 +18,10 @@ PAR2ProcCPUStaging::~PAR2ProcCPUStaging() {
 
 /** initialization **/
 PAR2ProcCPU::PAR2ProcCPU(IF_LIBUV(uv_loop_t* _loop,) int stagingAreas)
-: IPAR2ProcBackend(IF_LIBUV(_loop)), sliceSize(0), numThreads(0), gf(NULL), staging(stagingAreas), memProcessing(NULL), transferThread(PAR2ProcCPU::transfer_slice, this) {
+: IPAR2ProcBackend(IF_LIBUV(_loop)), sliceSize(0), numThreads(0), gf(NULL), staging(stagingAreas), memProcessing(NULL), transferRR(0), nextBatchSeq(0), nextSubmitSeq(0), kernelSubmitting(false) {
 	
 	// default number of threads = number of CPUs available
 	setNumThreads(-1);
-	transferThread.name = "gf_transfer";
 #ifdef DEBUG_STAT_THREAD_EMPTY
 	endSignalled = false;
 	statWorkerIdleEvents = 0;
@@ -37,19 +39,31 @@ void PAR2ProcCPU::setNumThreads(int threads) {
 	numThreads = threads;
 	if(!gf) return;
 	
-	int oldThreads = thWorkers.size();
-	if(threads == oldThreads) return;
-	
-	for(int i=oldThreads-1; i>=threads; i--)
-		thWorkers[i].end();
-	thWorkers.resize(threads);
-	for(int i=oldThreads; i<threads; i++) {
-		thWorkers[i].lowPrio = true;
-		thWorkers[i].name = "gf_worker";
-		thWorkers[i].setCallback(PAR2ProcCPU::compute_worker, this);
+	int oldThreads = (int)thWorkers.size();
+	if(threads != oldThreads) {
+		for(int i=oldThreads-1; i>=threads; i--)
+			thWorkers[i]->end();
+		thWorkers.resize(threads);
+		for(int i=oldThreads; i<threads; i++) {
+			thWorkers[i].reset(new MessageThread(PAR2ProcCPU::compute_worker, this));
+			thWorkers[i]->lowPrio = true;
+			thWorkers[i]->name = "gf_worker";
+		}
 	}
 	
-	if(alignedCurrentSliceSize) calcChunkSize();
+	int wantedTransfer = threads > 1 ? MIN(4, MAX(1, threads / 2)) : 1;
+	int oldTransfer = (int)transferThreads.size();
+	if(wantedTransfer != oldTransfer) {
+		for(int i=oldTransfer-1; i>=wantedTransfer; i--)
+			transferThreads[i]->end();
+		transferThreads.resize(wantedTransfer);
+		for(int i=oldTransfer; i<wantedTransfer; i++) {
+			transferThreads[i].reset(new MessageThread(PAR2ProcCPU::transfer_slice, this));
+			transferThreads[i]->name = "gf_transfer";
+		}
+	}
+	
+	if(threads != oldThreads && alignedCurrentSliceSize) calcChunkSize();
 }
 
 bool PAR2ProcCPU::init(Galois16Methods method, unsigned _inputGrouping, size_t _chunkLen) {
@@ -76,7 +90,15 @@ bool PAR2ProcCPU::init(Galois16Methods method, unsigned _inputGrouping, size_t _
 	for(auto& area : staging) {
 		// setup indicators to know if buffers are being used
 		area.setIsActive(false);
+		area.prepDone = 0;
+		area.prepTarget = 0;
+		area.prepReady = false;
+		area.batchSeq = 0;
 	}
+	nextBatchSeq = 0;
+	nextSubmitSeq = 0;
+	transferRR = 0;
+	kernelSubmitting = false;
 	if(!reallocMemInput()) // allocate input staging area
 		ret = false;
 	processingAdd = false;
@@ -173,11 +195,15 @@ void PAR2ProcCPU::freeProcessingMem() {
 	}
 }
 void PAR2ProcCPU::_deinit() {
+	for(auto& t : transferThreads)
+		t->end();
+	for(auto& t : transferThreads)
+		t->join();
 	for(auto& worker : thWorkers)
-		worker.end();
+		worker->end();
 	// wait for workers to clean up before free'ing more memory
 	for(auto& worker : thWorkers)
-		worker.join();
+		worker->join();
 	
 	for(auto& area : staging) {
 		if(area.src) ALIGN_FREE(area.src);
@@ -196,7 +222,6 @@ PAR2ProcCPU::~PAR2ProcCPU() {
 }
 
 /** prepare **/
-// TODO: future idea: multiple prepare threads? Not sure if there's a case where it's particularly beneficial...
 struct transfer_data {
 	bool finish; // false = prepare, true = finish
 	
@@ -209,7 +234,6 @@ struct transfer_data {
 	
 	// prepare specific
 	size_t dstLen;
-	unsigned submitInBufs;
 	unsigned inBufId;
 	NOTIFY_DECL(cbPrep, promPrep);
 	
@@ -217,6 +241,35 @@ struct transfer_data {
 	NOTIFY_BOOL_DECL(cbOut, promOut);
 	int cksumSuccess;
 };
+
+void PAR2ProcCPU::drainReadyBatches() {
+	std::unique_lock<std::mutex> lk(submitMu);
+	if(kernelSubmitting) return;
+	kernelSubmitting = true;
+	while(true) {
+		int readyIdx = -1;
+		unsigned readyCount = 0;
+		for(unsigned i = 0; i < staging.size(); i++) {
+			auto& area = staging[i];
+			if(area.prepReady && area.batchSeq == nextSubmitSeq) {
+				readyIdx = (int)i;
+				readyCount = area.prepTarget;
+				area.prepDone = 0;
+				area.prepTarget = 0;
+				area.prepReady = false;
+				nextSubmitSeq++;
+				break;
+			}
+		}
+		if(readyIdx < 0) {
+			kernelSubmitting = false;
+			return;
+		}
+		lk.unlock();
+		run_kernel((unsigned)readyIdx, readyCount);
+		lk.lock();
+	}
+}
 
 // prepare thread process function
 void PAR2ProcCPU::transfer_slice(void* _parent, ThreadMessageQueue<void*>& q) {
@@ -227,14 +280,23 @@ void PAR2ProcCPU::transfer_slice(void* _parent, ThreadMessageQueue<void*>& q) {
 			data->cksumSuccess = parent->gf->finish_packed_cksum(data->dst, data->src, data->size, data->numBufs, data->index, data->chunkLen);
 			NOTIFY_DONE(data, parent->_queueRecv, data->promOut, data->cksumSuccess);
 		} else {
-			if(data->src)
+			if(data->src) {
 				parent->gf->prepare_packed_cksum(data->dst, data->src, data->size, data->dstLen, data->numBufs, data->index, data->chunkLen);
-			if(data->submitInBufs) {
-				// queue async compute
-				parent->run_kernel(data->inBufId, data->submitInBufs);
+				bool ready = false;
+				{
+					std::lock_guard<std::mutex> lk(parent->submitMu);
+					auto& area = parent->staging[data->inBufId];
+					area.prepDone++;
+					if(area.prepTarget && area.prepDone == area.prepTarget) {
+						area.prepReady = true;
+						ready = true;
+					}
+				}
+				if(ready)
+					parent->drainReadyBatches();
 			}
 			
-			// signal main thread that prepare has completed
+			// signal main thread that prepare has completed so input buffer can be reused
 			NOTIFY_DONE(data, parent->_queueSent, data->promPrep);
 		}
 		IF_NOT_LIBUV(delete data);
@@ -292,16 +354,21 @@ FUTURE_RETURN_T PAR2ProcCPU::_addInput(const void* buffer, size_t size, T inputN
 	data->chunkLen = chunkLen;
 	IF_LIBUV(data->cbPrep = cb);
 	
-	data->submitInBufs = (flush || currentStagingInputs == inputBatchSize || (
+	unsigned submitInBufs = (flush || currentStagingInputs == inputBatchSize || (
 		// allow submitting early if there's no active processing
 		stagingActiveCount_get() == 0 && staging.size() > 1 && currentStagingInputs >= minInBatchSize
 	)) ? currentStagingInputs : 0;
 	data->inBufId = currentStagingArea;
 	
-	if(data->submitInBufs) {
+	if(submitInBufs) {
 		stagingActiveCount_inc();
 		area.setIsActive(true); // lock this buffer until processing is complete
 		statBatchesStarted++;
+		{
+			std::lock_guard<std::mutex> lk(submitMu);
+			area.prepTarget = submitInBufs;
+			area.batchSeq = nextBatchSeq++;
+		}
 		currentStagingInputs = 0;
 		if(++currentStagingArea == staging.size())
 			currentStagingArea = 0;
@@ -309,7 +376,7 @@ FUTURE_RETURN_T PAR2ProcCPU::_addInput(const void* buffer, size_t size, T inputN
 	
 	IF_LIBUV(pendingInCallbacks++);
 	IF_NOT_LIBUV(auto future = data->promPrep.get_future());
-	transferThread.send(data);
+	transferThreads[transferRR++ % transferThreads.size()]->send(data);
 	
 	IF_NOT_LIBUV(return future);
 }
@@ -323,19 +390,35 @@ void PAR2ProcCPU::dummyInput(uint16_t inputNum, bool flush) {
 	set_coeffs(area, currentStagingInputs, inputNum);
 	currentStagingInputs++;
 	
-	if(flush || currentStagingInputs == inputBatchSize || (
+	bool submit = (flush || currentStagingInputs == inputBatchSize || (
 		stagingActiveCount_get() == 0 && staging.size() > 1 && currentStagingInputs >= minInBatchSize
-	)) {
+	));
+
+	unsigned count = currentStagingInputs;
+	if(submit) {
 		stagingActiveCount_inc();
 		area.setIsActive(true); // lock this buffer until processing is complete
 		statBatchesStarted++;
-		
-		run_kernel(currentStagingArea, currentStagingInputs);
-		
 		currentStagingInputs = 0;
 		if(++currentStagingArea == staging.size())
 			currentStagingArea = 0;
 	}
+
+	bool ready = false;
+	{
+		std::lock_guard<std::mutex> lk(submitMu);
+		area.prepDone++;
+		if(submit) {
+			area.prepTarget = count;
+			area.batchSeq = nextBatchSeq++;
+		}
+		if(area.prepTarget && area.prepDone == area.prepTarget) {
+			area.prepReady = true;
+			ready = true;
+		}
+	}
+	if(ready)
+		drainReadyBatches();
 }
 
 bool PAR2ProcCPU::fillInput(const void* buffer) {
@@ -371,22 +454,29 @@ void PAR2ProcCPU::set_coeffs(PAR2ProcCPUStaging& area, unsigned idx, const uint1
 void PAR2ProcCPU::flush() {
 	if(!currentStagingInputs) return; // no inputs to flush
 	
-	// send a flush signal by queueing up a prepare, but with a NULL buffer
-	struct transfer_data* data = new struct transfer_data;
-	data->finish = false;
-	data->src = NULL;
-	data->submitInBufs = currentStagingInputs;
-	data->inBufId = currentStagingArea;
+	unsigned bufId = currentStagingArea;
+	unsigned count = currentStagingInputs;
 	
 	stagingActiveCount_inc();
-	staging[currentStagingArea].setIsActive(true); // lock this buffer until processing is complete
+	staging[bufId].setIsActive(true); // lock this buffer until processing is complete
 	statBatchesStarted++;
 	currentStagingInputs = 0;
 	if(++currentStagingArea == staging.size())
 		currentStagingArea = 0;
 	
-	IF_LIBUV(pendingInCallbacks++);
-	transferThread.send(data);
+	bool ready = false;
+	{
+		std::lock_guard<std::mutex> lk(submitMu);
+		auto& area = staging[bufId];
+		area.prepTarget = count;
+		area.batchSeq = nextBatchSeq++;
+		if(area.prepDone == area.prepTarget) {
+			area.prepReady = true;
+			ready = true;
+		}
+	}
+	if(ready)
+		drainReadyBatches();
 }
 
 /** finish **/
@@ -417,7 +507,7 @@ FUTURE_RETURN_BOOL_T PAR2ProcCPU::getOutput(unsigned index, void* output  IF_LIB
 #else
 	auto future = data->promOut.get_future();
 #endif
-	transferThread.send(data);
+	transferThreads[transferRR++ % transferThreads.size()]->send(data);
 	
 	IF_NOT_LIBUV(return future);
 }
@@ -575,7 +665,7 @@ void PAR2ProcCPU::run_kernel(unsigned inBuf, unsigned numInputs) {
 				
 				outputIdx += req->numOutputs;
 				if(tc == threadsPerChunk-1) assert(outputIdx == outputExponents.size());
-				thWorkers[thread].send(req);
+				thWorkers[thread]->send(req);
 				thread++;
 			}
 		}
@@ -594,7 +684,7 @@ void PAR2ProcCPU::run_kernel(unsigned inBuf, unsigned numInputs) {
 			req->numChunks = fullChunksPerThread;
 			req->output = static_cast<char*>(memProcessing) + sliceOffset*outputExponents.size();
 			
-			thWorkers[thread].send(req);
+			thWorkers[thread]->send(req);
 			chunk += fullChunksPerThread;
 		}
 	}
