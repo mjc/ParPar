@@ -135,6 +135,7 @@ public:
 		unsigned minBatch = 0
 	);
 	void freeProcessingMem() override;
+	void freeInputMem() override;
 	
 	inline void _setAreaActive(int area, bool active) {
 		staging[area].setIsActive(active);

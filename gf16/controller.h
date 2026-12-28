@@ -267,6 +267,8 @@ public:
 #else
 	inline void deinit() { _deinit(); }
 #endif
+	// Optional input-only release after endInput, before fetching output.
+	virtual void freeInputMem() {}
 	virtual void freeProcessingMem() = 0;
 
 	inline unsigned getInputBatchSize() const {
@@ -389,6 +391,11 @@ public:
 #ifdef USE_LIBUV
 	void deinit(PAR2ProcPlainCb cb);
 #endif
+	// Call after endInput has completed if output buffers need the staging memory.
+	inline void freeInputMem() {
+		for(auto& backend : backends)
+			backend.be->freeInputMem();
+	}
 	inline void freeProcessingMem() {
 		for(auto& backend : backends)
 			backend.be->freeProcessingMem();
