@@ -207,24 +207,46 @@ bool PAR2Proc::_addInput(const void* buffer, size_t size, uint16_t inputRef, T i
 	
 	// if the last add was unsuccessful, we assume that failed add is now being resent
 	// TODO: consider some better system - e.g. it may be worthwhile allowing accepting backends to continue to get new buffers? or perhaps use this as an opportunity to size up the size?
+	// Check readiness across all backends first so the all-success path avoids
+	// inserting and immediately erasing backend.added nodes.
 	bool success = true;
-	for(auto& backend : backends) {
+	bool hasTrackedAdded = false;
+	uint64_t submitMask = 0;
+	const bool useMask = backends.size() <= 64;
+	std::vector<uint8_t> submitVec;
+	if(!useMask) submitVec.resize(backends.size(), 0);
+	for(size_t i = 0; i < backends.size(); i++) {
+		auto& backend = backends[i];
+		if(!backend.added.empty()) hasTrackedAdded = true;
 		if(backend.currentOffset >= size) continue;
 		size_t amount = (std::min)(size-backend.currentOffset, backend.currentSliceSize);
 		if(amount == 0) continue;
-		if(backend.added.find(inputRef) == backend.added.end()) {
-			bool canAdd = backend.be->canAdd() != PROC_ADD_FULL;
-			if(canAdd)
-				backend.be->addInput(static_cast<const char*>(buffer) + backend.currentOffset, amount, inputNumOrCoeffs, flush, cbRef->second.backendCb);
-			success = success && canAdd;
-			if(canAdd) backend.added.insert(inputRef);
+		if(!backend.added.empty() && backend.added.find(inputRef) != backend.added.end()) continue;
+		bool canAdd = backend.be->canAdd() != PROC_ADD_FULL;
+		if(canAdd) {
+			if(useMask) submitMask |= (uint64_t{1} << i);
+			else submitVec[i] = 1;
+		} else {
+			success = false;
 		}
+	}
+	for(size_t i = 0; i < backends.size(); i++) {
+		bool shouldAdd = useMask ? ((submitMask & (uint64_t{1} << i)) != 0) : (submitVec[i] != 0);
+		if(!shouldAdd) continue;
+		auto& backend = backends[i];
+		size_t amount = (std::min)(size-backend.currentOffset, backend.currentSliceSize);
+		backend.be->addInput(static_cast<const char*>(buffer) + backend.currentOffset, amount, inputNumOrCoeffs, flush, cbRef->second.backendCb);
+		if(!success) backend.added.insert(inputRef);
 	}
 	if(success) {
 		hasAdded = true;
-		for(auto& backend : backends)
-			backend.added.erase(inputRef);
-		// have seen the above line segfault in qemu-user RV64, but not if changed to `backend.added.erase(backend.added.find(inputRef))` - don't understand why, maybe dodgy C++ runtime?
+		if(hasTrackedAdded) {
+			for(auto& backend : backends) {
+				if(!backend.added.empty())
+					backend.added.erase(inputRef);
+			}
+			// have seen the above line segfault in qemu-user RV64, but not if changed to `backend.added.erase(backend.added.find(inputRef))` - don't understand why, maybe dodgy C++ runtime?
+		}
 	}
 	return success;
 }

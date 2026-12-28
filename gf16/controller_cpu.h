@@ -19,6 +19,19 @@ struct PAR2ProcCPUDomainSlice {
 };
 
 
+struct PAR2ProcCPUComputeReq : PAR2ProcBackendBaseComputeReq {
+	unsigned inputGrouping;
+	uint16_t numOutputs;
+	const uint16_t *outNonZero;
+	const uint16_t* coeffs;
+	size_t len, chunkSize, numChunks;
+	const void* input;
+	void* output;
+	bool add;
+
+	std::atomic<int>* procRefs;
+};
+
 class PAR2ProcCPUStaging : public IPAR2ProcStaging {
 public:
 	void* src;
@@ -27,6 +40,7 @@ public:
 	unsigned prepTarget;
 	bool prepReady;
 	uint64_t batchSeq;
+	std::vector<PAR2ProcCPUComputeReq> computeReqs;
 	
 	PAR2ProcCPUStaging() : IPAR2ProcStaging(), src(nullptr), prepDone(0), prepTarget(0), prepReady(false), batchSeq(0) {}
 	~PAR2ProcCPUStaging();
@@ -77,7 +91,11 @@ private:
 	
 	template<typename T> FUTURE_RETURN_T _addInput(const void* buffer, size_t size, T inputNumOrCoeffs, bool flush  IF_LIBUV(, const PAR2ProcPlainCb& cb));
 	
+	struct transfer_data;
 #ifdef USE_LIBUV
+	// Only the loop thread touches this cache. Each queued transfer owns its
+	// request until _notifySent receives it, even if the staging area is reused.
+	std::vector<std::unique_ptr<transfer_data>> freeInputTransfers;
 	void _notifySent(void* _req) override;
 	void _notifyRecv(void* _req) override;
 	void _notifyProc(void* _req) override;
