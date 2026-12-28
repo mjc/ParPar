@@ -276,7 +276,7 @@ public:
 		return statBatchesStarted;
 	}
 	
-	inline void setMinInputBatchSize(unsigned size) {
+	virtual void setMinInputBatchSize(unsigned size) {
 		minInBatchSize = size ? size : inputBatchSize;
 	}
 	

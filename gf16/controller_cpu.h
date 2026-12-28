@@ -40,7 +40,13 @@ private:
 	
 	// staging area from which processing is performed
 	std::vector<PAR2ProcCPUStaging> staging;
-	bool reallocMemInput();
+	bool autoInputBatchSize;
+	unsigned explicitMinInBatchSize;
+	unsigned maxInputBatchSize;
+	unsigned defaultInputBatchSize;
+	size_t domainL3Size;
+	bool reallocMemInput(unsigned batchSize = 0);
+	bool updateAutoInputBatchSize(unsigned numOutputs);
 	void* memProcessing; // TODO: break this into chunks, to avoid massive single allocation
 	
 	void calcChunkSize();
@@ -87,6 +93,17 @@ public:
 	bool setCurrentSliceSize(size_t newSliceSize) override;
 	
 	bool setRecoverySlices(unsigned numSlices, const uint16_t* exponents = NULL) override;
+	void setMinInputBatchSize(unsigned size) override;
+	void setMaxInputBatchSize(unsigned size);
+	void setL3CacheSize(size_t l3Bytes);
+	inline size_t getL3CacheSize() const {
+		return domainL3Size;
+	}
+	static unsigned calcAutoInputBatchSize(
+		unsigned defaultBatch, unsigned idealMultiple, size_t sliceSize,
+		unsigned numOutputs, unsigned stagingAreas, size_t l3Size,
+		unsigned minBatch = 0
+	);
 	void freeProcessingMem() override;
 	
 	inline void _setAreaActive(int area, bool active) {

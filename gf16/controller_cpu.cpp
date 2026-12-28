@@ -1,4 +1,5 @@
 #include "controller_cpu.h"
+#include "cpu_topology.h"
 #include "../src/platform.h"
 #include "gfmat_coeff.h"
 #include <cassert>
@@ -18,8 +19,9 @@ PAR2ProcCPUStaging::~PAR2ProcCPUStaging() {
 
 /** initialization **/
 PAR2ProcCPU::PAR2ProcCPU(IF_LIBUV(uv_loop_t* _loop,) int stagingAreas)
-: IPAR2ProcBackend(IF_LIBUV(_loop)), sliceSize(0), numThreads(0), gf(NULL), staging(stagingAreas), memProcessing(NULL), transferRR(0), nextBatchSeq(0), nextSubmitSeq(0), kernelSubmitting(false) {
-	
+: IPAR2ProcBackend(IF_LIBUV(_loop)), sliceSize(0), numThreads(0), gf(NULL), staging(stagingAreas), autoInputBatchSize(true), explicitMinInBatchSize(0), maxInputBatchSize(0), defaultInputBatchSize(12), domainL3Size(0), memProcessing(NULL), transferRR(0), nextBatchSeq(0), nextSubmitSeq(0), kernelSubmitting(false) {
+	size_t ignoredL2 = 0;
+	detect_cpu_cache_sizes(ignoredL2, domainL3Size);
 	// default number of threads = number of CPUs available
 	setNumThreads(-1);
 #ifdef DEBUG_STAT_THREAD_EMPTY
@@ -76,13 +78,15 @@ bool PAR2ProcCPU::init(Galois16Methods method, unsigned _inputGrouping, size_t _
 	chunkLen = _chunkLen ? _chunkLen : info.idealChunkSize;
 	alignment = info.alignment;
 	stride = info.stride;
-	inputBatchSize = _inputGrouping;
-	if(!inputBatchSize) {
-		// round 12 to nearest idealInputMultiple
-		inputBatchSize = (12 + info.idealInputMultiple/2);
-		inputBatchSize -= inputBatchSize % info.idealInputMultiple;
-		if(inputBatchSize < info.idealInputMultiple) inputBatchSize = info.idealInputMultiple;
-	}
+	autoInputBatchSize = (_inputGrouping == 0);
+	explicitMinInBatchSize = 0;
+	// round 12 to nearest idealInputMultiple
+	defaultInputBatchSize = (12 + info.idealInputMultiple/2);
+	defaultInputBatchSize -= defaultInputBatchSize % info.idealInputMultiple;
+	if(defaultInputBatchSize < info.idealInputMultiple) defaultInputBatchSize = info.idealInputMultiple;
+	if(autoInputBatchSize && maxInputBatchSize > 0 && maxInputBatchSize < defaultInputBatchSize)
+		defaultInputBatchSize = maxInputBatchSize;
+	inputBatchSize = _inputGrouping ? _inputGrouping : defaultInputBatchSize;
 	minInBatchSize = inputBatchSize;
 	
 	alignedSliceSize = gf->alignToStride(sliceSize) + stride; // add extra stride, because checksum requires an extra block
@@ -112,14 +116,22 @@ bool PAR2ProcCPU::init(Galois16Methods method, unsigned _inputGrouping, size_t _
 	return ret;
 }
 
-bool PAR2ProcCPU::reallocMemInput() {
-	bool ret = true;
-	for(auto& area : staging) {
-		if(area.src) ALIGN_FREE(area.src);
-		ALIGN_ALLOC(area.src, inputBatchSize * alignedSliceSize, alignment);
-		if(!area.src) ret = false;
+bool PAR2ProcCPU::reallocMemInput(unsigned batchSize) {
+	unsigned targetBatch = batchSize ? batchSize : inputBatchSize;
+	std::vector<void*> newBufs(staging.size(), nullptr);
+	for(size_t i = 0; i < staging.size(); i++) {
+		ALIGN_ALLOC(newBufs[i], (size_t)targetBatch * alignedSliceSize, alignment);
+		if(!newBufs[i]) {
+			for(size_t j = 0; j < i; j++)
+				ALIGN_FREE(newBufs[j]);
+			return false;
+		}
 	}
-	return ret;
+	for(size_t i = 0; i < staging.size(); i++) {
+		if(staging[i].src) ALIGN_FREE(staging[i].src);
+		staging[i].src = newBufs[i];
+	}
+	return true;
 }
 
 void PAR2ProcCPU::calcChunkSize() {
@@ -161,8 +173,105 @@ bool PAR2ProcCPU::setCurrentSliceSize(size_t newSliceSize) {
 		}
 	}
 	calcChunkSize();
-	
+	if(ret && !outputExponents.empty() && stagingActiveCount_get() == 0 && currentStagingInputs == 0) {
+		unsigned prevBatch = inputBatchSize;
+		if(!updateAutoInputBatchSize(outputExponents.size()))
+			return false;
+		if(inputBatchSize != prevBatch) {
+			for(auto& area : staging)
+				area.procCoeffs.resize(outputExponents.size() * inputBatchSize);
+		}
+	}
+
 	return ret;
+}
+
+void PAR2ProcCPU::setMinInputBatchSize(unsigned size) {
+	explicitMinInBatchSize = size;
+	minInBatchSize = size ? MIN(size, inputBatchSize) : inputBatchSize;
+}
+
+void PAR2ProcCPU::setMaxInputBatchSize(unsigned size) {
+	maxInputBatchSize = size;
+	if(autoInputBatchSize && gf && size > 0 && size < defaultInputBatchSize) {
+		defaultInputBatchSize = size;
+		if(stagingActiveCount_get() == 0 && currentStagingInputs == 0 && inputBatchSize > size) {
+			if(!staging[0].src || reallocMemInput(size)) {
+				inputBatchSize = size;
+				minInBatchSize = explicitMinInBatchSize ? MIN(explicitMinInBatchSize, inputBatchSize) : inputBatchSize;
+				if(!outputExponents.empty()) {
+					for(auto& area : staging)
+						area.procCoeffs.resize(outputExponents.size() * inputBatchSize);
+				}
+			}
+		}
+	}
+}
+
+void PAR2ProcCPU::setL3CacheSize(size_t l3Bytes) {
+	domainL3Size = l3Bytes;
+}
+
+unsigned PAR2ProcCPU::calcAutoInputBatchSize(
+	unsigned defaultBatch, unsigned idealMultiple, size_t sliceSize,
+	unsigned numOutputs, unsigned stagingAreas, size_t l3Size,
+	unsigned minBatch
+) {
+	if(!defaultBatch || !l3Size || !sliceSize || !numOutputs || !stagingAreas)
+		return defaultBatch;
+
+	size_t halfL3 = l3Size / 2;
+	// Only shrink batch size when output accumulation fits in half of L3.
+	// Once memProcessing exceeds L3/2, shrinking inputBatchSize increases DRAM passes.
+	if((size_t)numOutputs > halfL3 / sliceSize)
+		return defaultBatch;
+
+	// Packing reads source data while workers consume the previous batch.
+	// Leave 1/8 of L3 free beyond the output and staging budgets. Using the
+	// entire cache for those buffers can make packing slower than full batches.
+	const size_t stagingBudget = (l3Size / 8) * 3;
+	size_t maxB = (stagingBudget / sliceSize) / stagingAreas;
+	// Keep the default if fewer than two inputs fit per staging area.
+	if(maxB < 2 || maxB >= defaultBatch)
+		return defaultBatch;
+
+	unsigned mult = idealMultiple ? idealMultiple : 1;
+	unsigned chosen;
+	if(maxB >= mult) {
+		chosen = (unsigned)(maxB - (maxB % mult));
+	} else if(mult > 1 && maxB >= mult / 2 && mult / 2 >= 2) {
+		chosen = mult / 2;
+	} else {
+		chosen = (unsigned)maxB;
+	}
+
+	unsigned floorB = (minBatch > 2) ? minBatch : 2;
+	if(chosen < floorB) chosen = floorB;
+	if(chosen > defaultBatch) chosen = defaultBatch;
+	return chosen;
+}
+
+bool PAR2ProcCPU::updateAutoInputBatchSize(unsigned numOutputs) {
+	if(!autoInputBatchSize || !gf || !numOutputs || !sliceSize || staging.empty())
+		return true;
+	if(stagingActiveCount_get() != 0 || currentStagingInputs != 0)
+		return true;
+
+	const Galois16MethodInfo& info = gf->info();
+	size_t effSlice = currentSliceSize ? currentSliceSize : sliceSize;
+	unsigned target = calcAutoInputBatchSize(
+		defaultInputBatchSize, info.idealInputMultiple, effSlice,
+		numOutputs, (unsigned)staging.size(), domainL3Size,
+		explicitMinInBatchSize
+	);
+
+	if(target != inputBatchSize) {
+		if(staging[0].src && !reallocMemInput(target))
+			return false;
+		inputBatchSize = target;
+		minInBatchSize = explicitMinInBatchSize ? MIN(explicitMinInBatchSize, inputBatchSize) : inputBatchSize;
+	}
+	return true;
 }
 
 bool PAR2ProcCPU::setRecoverySlices(unsigned numSlices, const uint16_t* exponents) {
@@ -171,6 +280,9 @@ bool PAR2ProcCPU::setRecoverySlices(unsigned numSlices, const uint16_t* exponent
 	outputExponents.clear();
 	if(!numSlices) return true;
 	
+	if(!updateAutoInputBatchSize(numSlices))
+		return false;
+
 	outputExponents.resize(numSlices, 1); // default to 1 to bypass output==0 add shortcut (if we're going with custom coeffs)
 	if(exponents)
 		memcpy(outputExponents.data(), exponents, numSlices * sizeof(uint16_t));
