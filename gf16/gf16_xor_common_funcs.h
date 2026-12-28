@@ -18,6 +18,7 @@
 #endif
 
 #ifdef _AVAILABLE
+# if MWORD_SIZE != 32
 # include "gf16_checksum_x86.h"
 static HEDLEY_ALWAYS_INLINE void gf16_xor_prep_split(_mword ta, _mword tb, _mword* tl, _mword* th) {
 	/* split to high/low parts */
@@ -124,6 +125,7 @@ static HEDLEY_ALWAYS_INLINE void _FN(gf16_xor_prepare_blocku)(void* dst, const v
 	memcpy(tmp, src, remaining);
 	_FN(gf16_xor_prepare_block)(dst, tmp);
 }
+# endif /* MWORD_SIZE != 32 */
 #endif
 
 

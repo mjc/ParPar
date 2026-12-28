@@ -3,6 +3,7 @@
 #include "gf16_xor_common.h"
 #undef _GF16_XORJIT_COPY_ALIGN
 #include <string.h>
+#include <stdlib.h>
 
 #if defined(__AVX2__) && defined(PLATFORM_AMD64)
 int gf16_xor_available_avx2 = 1;
@@ -13,383 +14,290 @@ int gf16_xor_available_avx2 = 0;
 
 #if defined(__AVX2__) && defined(PLATFORM_AMD64)
 
-ALIGN_TO(16, __m128i xor256_jit_clut_code1[64]);
-ALIGN_TO(16, uint8_t xor256_jit_clut_info_mem[64]);
-ALIGN_TO(16, __m64 xor256_jit_nums[128]);
-ALIGN_TO(16, __m64 xor256_jit_rmask[128]);
+#define XORDEP_AVX_XOR_OPTIMAL 1
+#define XOR256_SINGLE_MAX_CODE 2048u
+#define XOR256_MAX_PROBES 32
+#define XOR256_TABLE_SIZE 32768
+#define XOR256_POOL_SIZE (16u * 1024u * 1024u)
 
-static int xor256_jit_created = 0;
-
-static void gf16_xor_create_jit_lut_avx2(void) {
-	uint_fast32_t i;
-	int j;
-	
-	if(xor256_jit_created) return;
-	xor256_jit_created = 1;
-	
-	memset(xor256_jit_clut_code1, 0, sizeof(xor256_jit_clut_code1));
-	
-	
-	for(i=0; i<64; i++) {
-		int m = (i&1) | ((i&8)>>2) | ((i&2)<<1) | ((i&16)>>1) | ((i&4)<<2) | (i&32); /* interleave bits */
-		uint_fast8_t posM = 0;
-		uint8_t* pC = (uint8_t*)(xor256_jit_clut_code1 + i);
-		
-		for(j=0; j<3; j++) {
-			int msk = m&3;
-			
-			if(msk) {
-				int reg = msk-1;
-				
-				/* if we ever support 32-bit, need to ensure that vpxor/load is fixed length */
-				pC += _jit_vpxor_m(pC, reg, reg, AX, lshift32(j-4, 5));
-				/* advance pointers */
-				posM += 5;
-			}
-			
-			m >>= 2;
-		}
-		
-		xor256_jit_clut_info_mem[i] = posM;
-	}
-	
-	memset(xor256_jit_nums, 255, sizeof(xor256_jit_nums));
-	memset(xor256_jit_rmask, 0, sizeof(xor256_jit_rmask));
-	for(i=0; i<128; i++) {
-		uint8_t* nums = (uint8_t*)(xor256_jit_nums + i),
-		       * rmask = (uint8_t*)(xor256_jit_rmask + i);
-		for(j=0; j<8; j++) {
-			if(i & (1<<j)) {
-				*nums++ = j;
-				rmask[j] = (1<<3)+1;
-			}
-		}
-	}
-}
-
-static HEDLEY_ALWAYS_INLINE __m128i ssse3_tzcnt_epi16(__m128i v) {
-	__m128i lmask = _mm_set1_epi8(0xf);
-	__m128i low = _mm_shuffle_epi8(_mm_set_epi8(
-		0,1,0,2,0,1,0,3,0,1,0,2,0,1,0,16
-	), _mm_and_si128(v, lmask));
-	__m128i high = _mm_shuffle_epi8(_mm_set_epi8(
-		4,5,4,6,4,5,4,7,4,5,4,6,4,5,4,16
-	), _mm_and_si128(_mm_srli_epi16(v, 4), lmask));
-	__m128i combined = _mm_min_epu8(low, high);
-	low = combined;
-	high = _mm_srli_epi16(_mm_or_si128(combined, _mm_set1_epi8(8)), 8);
-	return _mm_min_epu8(low, high);
-}
-/* TODO: explore the following idea
-__m128i ssse3_tzcnt_epi16(__m128i v) { // if v==0, returns 0xffff instead of 16
-	// isolate lowest bit
-	__m128i lbit = _mm_andnot_si128(_mm_add_epi16(v, _mm_set1_epi16(-1)), v);
-	// sequence from https://www.chessprogramming.org/De_Bruijn_Sequence#B.282.2C_4.29
-	// might also be able to use a reversed bit sequence (0xf4b0) with mulhi+and instead of mullo+shift
-	__m128i seq = _mm_srli_epi16(_mm_mullo_epi16(lbit, _mm_set1_epi16(0x0d2f)), 12);
-	__m128i ans = _mm_shuffle_epi8(_mm_set_epi8(
-		12, 13, 4, 14, 10, 5, 7, 15, 11, 3, 9, 6, 2, 8, 1, 0
-	), seq);
-	return _mm_or_si128(ans, _mm_cmpeq_epi16(_mm_setzero_si128(), v));
-}
-*/
-static HEDLEY_ALWAYS_INLINE __m128i ssse3_lzcnt_epi16(__m128i v) {
-	__m128i lmask = _mm_set1_epi8(0xf);
-	__m128i low = _mm_shuffle_epi8(_mm_set_epi8(
-		4,4,4,4,4,4,4,4,5,5,5,5,6,6,7,16
-	), _mm_and_si128(v, lmask));
-	__m128i high = _mm_shuffle_epi8(_mm_set_epi8(
-		0,0,0,0,0,0,0,0,1,1,1,1,2,2,3,16
-	), _mm_and_si128(_mm_srli_epi16(v, 4), lmask));
-	__m128i combined = _mm_min_epu8(low, high);
-	low = _mm_or_si128(combined, _mm_set1_epi16(8));
-	high = _mm_srli_epi16(combined, 8);
-	return _mm_min_epu8(low, high);
-}
-static HEDLEY_ALWAYS_INLINE __m128i sse4_lzcnt_to_mask_epi16(__m128i v) {
-	__m128i zeroes = _mm_cmpeq_epi16(v, _mm_setzero_si128());
-	v = _mm_blendv_epi8(
-		v,
-		_mm_slli_si128(v, 1),
-		_mm_cmplt_epi16(v, _mm_set1_epi16(8))
-	);
-	__m128i bits = _mm_shuffle_epi8(_mm_set_epi32(
-		0x01020408, 0x10204080,
-		0x01020408, 0x10204000 // <- '00' instead of '80': fix this case specifically
-	), v);
-	return _mm_or_si128(bits, _mm_slli_epi16(zeroes, 15));
-}
-
-static inline uint8_t xor_write_avx_load_part(uint8_t* HEDLEY_RESTRICT* jitptr, uint8_t reg, int16_t lowest, int16_t highest) {
-	if(lowest < 16) {
-		if(lowest < 3) {
-			if(highest > 2) {
-				*jitptr += _jit_vpxor_m(*jitptr, reg, (uint_fast8_t)highest, AX, lowest*32-128);
-			} else if(highest >= 0) {
-				*jitptr += _jit_vmovdqa_load(*jitptr, reg, AX, highest*32-128);
-				*jitptr += _jit_vpxor_m(*jitptr, reg, reg, AX, lowest*32-128);
-			} else
-				*jitptr += _jit_vmovdqa_load(*jitptr, reg, AX, lowest*32-128);
-		} else {
-			if(highest >= 0) {
-				/* highest dep cannot be sourced from memory */
-				*jitptr += _jit_vpxor_r(*jitptr, reg, (uint_fast8_t)highest, (uint_fast8_t)lowest);
-			} else
-#ifdef XORDEP_AVX_XOR_OPTIMAL
-			{
-				/* just change XOR at end to merge from this register */
-				return lowest;
-			}
-#else
-			/* just a move */
-			*jitptr += _jit_vmovdqa(*jitptr, reg, (uint_fast8_t)lowest);
-#endif
-		}
-	}
-	return reg;
-}
-
-// table originally from http://graphics.stanford.edu/~seander/bithacks.html#CountBitsSetTable
-// modified for our use (items pre-multiplied by 4, only 128 entries)
-static const unsigned char xor256_jit_len[128] = 
-{
-#   define B2(n) n,     n+4,     n+4,     n+8
-#   define B4(n) B2(n), B2(n+4), B2(n+4), B2(n+8)
-#   define B6(n) B4(n), B4(n+4), B4(n+4), B4(n+8)
-	B6(0), B6(4)
-#undef B2
-#undef B4
-#undef B6
+struct gf16_xor256_entry {
+	uint32_t key;    /* (coeff) | (mode << 16) | (pf << 18) | (1u << 31) */
+	uint32_t offset; /* 0 = empty, else (byte offset in pool + 1) */
 };
 
-static inline int xor_write_avx_main_part(void* jitptr, uint8_t dep1, uint8_t dep2, int high) {
-	uint8_t dep = dep1 | dep2;
-	__m128i nums = _mm_loadl_epi64((__m128i*)(xor256_jit_nums + dep));
-	// expand to 8x32b + shift into place
-	__m256i srcs = _mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_add_epi8(nums, _mm_set1_epi8(high ? 10 : 3))), 11);
-	
-	__m128i regs = _mm_loadl_epi64((__m128i*)(xor256_jit_rmask + dep1));
-	__m128i regs2 = _mm_loadl_epi64((__m128i*)(xor256_jit_rmask + dep2));
-	regs = _mm_or_si128(regs, _mm_add_epi8(regs2, regs2));
-	
-	regs = _mm_shuffle_epi8(regs, nums);
-	__m256i inst = _mm256_add_epi8(
-		_mm256_slli_epi32(_mm256_cvtepu8_epi32(regs), 24),
-		_mm256_set1_epi32(0xB7EFFDC5) /* VPXOR op-code, but last byte is 0xC0 - ((1<<3)+1) to offset the fact that our registers num is +1 too much */
-	);
-	_mm256_storeu_si256((__m256i*)jitptr, _mm256_xor_si256(srcs, inst));
-	
-	return xor256_jit_len[dep];
+struct gf16_xor256_shared_scratch {
+	struct gf16_xor_scratch base; /* must be first */
+	jit_wx_pair* pool;
+	size_t used;
+	uint32_t lock;
+	struct gf16_xor256_entry table[XOR256_TABLE_SIZE];
+};
+
+static HEDLEY_ALWAYS_INLINE void xor256_lock(uint32_t* lock) {
+	while(__atomic_test_and_set(lock, __ATOMIC_ACQUIRE)) {
+		_mm_pause();
+	}
+}
+
+static HEDLEY_ALWAYS_INLINE void xor256_unlock(uint32_t* lock) {
+	__atomic_clear(lock, __ATOMIC_RELEASE);
+}
+
+static HEDLEY_ALWAYS_INLINE uint32_t xor256_tzcnt16(uint16_t v) {
+#if defined(__GNUC__) || defined(__clang__)
+	return (uint32_t)__builtin_ctz(v);
+#else
+	uint32_t c = 0;
+	while((v & 1) == 0) { v >>= 1; c++; }
+	return c;
+#endif
+}
+
+static inline uint8_t xor_write_avx_load_dep_mask(uint8_t* HEDLEY_RESTRICT* jitptr, uint8_t dstReg, uint16_t mask, int allowZeroCopy) {
+	if(mask == 0) return dstReg;
+	uint32_t first = xor256_tzcnt16(mask);
+	mask &= (uint16_t)(mask - 1);
+	if(mask == 0 && allowZeroCopy && first >= 3) {
+		return (uint8_t)first;
+	}
+	if(first < 3) {
+		*jitptr += _jit_vmovdqa_load(*jitptr, dstReg, AX, (int32_t)first * 32 - 128);
+	} else {
+		*jitptr += _jit_vmovdqa(*jitptr, dstReg, (uint_fast8_t)first);
+	}
+	while(mask) {
+		uint32_t b = xor256_tzcnt16(mask);
+		mask &= (uint16_t)(mask - 1);
+		if(b < 3) {
+			*jitptr += _jit_vpxor_m(*jitptr, dstReg, dstReg, AX, (int32_t)b * 32 - 128);
+		} else {
+			*jitptr += _jit_vpxor_r(*jitptr, dstReg, dstReg, (uint_fast8_t)b);
+		}
+	}
+	return dstReg;
+}
+
+static inline void xor_write_avx_xor_dep_mask(uint8_t* HEDLEY_RESTRICT* jitptr, uint8_t dstReg, uint16_t mask) {
+	while(mask) {
+		uint32_t b = xor256_tzcnt16(mask);
+		mask &= (uint16_t)(mask - 1);
+		if(b < 3) {
+			*jitptr += _jit_vpxor_m(*jitptr, dstReg, dstReg, AX, (int32_t)b * 32 - 128);
+		} else {
+			*jitptr += _jit_vpxor_r(*jitptr, dstReg, dstReg, (uint_fast8_t)b);
+		}
+	}
 }
 
 static inline void* xor_write_jit_avx(const void *HEDLEY_RESTRICT _scratch, uint8_t *HEDLEY_RESTRICT jitptr, uint16_t val, const int mode, const int prefetch) {
 	const struct gf16_xor_scratch *HEDLEY_RESTRICT scratch = (const struct gf16_xor_scratch*)_scratch;
-	uint_fast32_t bit;
-	
-	__m256i depmask = _mm256_load_si256((__m256i*)scratch->deps + (val & 0xf)*4);
-	depmask = _mm256_xor_si256(depmask,
-		_mm256_load_si256((__m256i*)(scratch->deps + ((val << 3) & 0x780)) + 1)
-	);
-	depmask = _mm256_xor_si256(depmask,
-		_mm256_load_si256((__m256i*)(scratch->deps + ((val >> 1) & 0x780)) + 2)
-	);
-	depmask = _mm256_xor_si256(depmask,
-		_mm256_load_si256((__m256i*)(scratch->deps + ((val >> 5) & 0x780)) + 3)
-	);
-	
-	__m128i common_mask, tmp3, tmp4;
-	
-	tmp3 = _mm256_castsi256_si128(depmask);
-	tmp4 = _mm256_extracti128_si256(depmask, 1);
-	
-	
-	ALIGN_TO(16, int16_t common_highest[8]);
-	ALIGN_TO(16, int16_t common_lowest[8]);
-	ALIGN_TO(16, int16_t dep1_highest[8]);
-	ALIGN_TO(16, int16_t dep1_lowest[8]);
-	ALIGN_TO(16, int16_t dep2_highest[8]);
-	ALIGN_TO(16, int16_t dep2_lowest[8]);
-	/* obtain index of lowest bit set, and clear it */
-	common_mask = _mm_and_si128(tmp3, tmp4);
-	__m128i lowest = ssse3_tzcnt_epi16(common_mask);
-	_mm_store_si128((__m128i*)common_lowest, lowest);
-	__m128i common_sub1 = _mm_add_epi16(common_mask, _mm_set1_epi16(-1)); // TODO: could re-use the VPXOR constant with _mm_sign_epi16 (and invert and/not below)
-	__m128i common_elim = _mm_andnot_si128(common_sub1, common_mask);
-	
-	__m128i highest;
-	common_mask = _mm_and_si128(common_mask, common_sub1);
-	
-	highest = ssse3_lzcnt_epi16(common_mask);
-	_mm_store_si128((__m128i*)common_highest, _mm_sub_epi16(_mm_set1_epi16(15), highest));
-	common_elim = _mm_or_si128(common_elim, sse4_lzcnt_to_mask_epi16(highest));
-	
-	/* clear highest/lowest bit from tmp3/4 */
-	tmp3 = _mm_xor_si128(tmp3, common_elim);
-	tmp4 = _mm_xor_si128(tmp4, common_elim);
-	
-	if(mode != XORDEP_JIT_MODE_MULADD) {
-		lowest = ssse3_tzcnt_epi16(tmp3);
-		_mm_store_si128((__m128i*)dep1_lowest, lowest);
-		tmp3 = _mm_and_si128(tmp3, _mm_add_epi16(tmp3, _mm_set1_epi16(-1)));
-		lowest = ssse3_tzcnt_epi16(tmp4);
-		_mm_store_si128((__m128i*)dep2_lowest, lowest);
-		tmp4 = _mm_and_si128(tmp4, _mm_add_epi16(tmp4, _mm_set1_epi16(-1)));
-	}
-	highest = ssse3_lzcnt_epi16(tmp3);
-	_mm_store_si128((__m128i*)dep1_highest, _mm_sub_epi16(_mm_set1_epi16(15), highest));
-	tmp3 = _mm_xor_si128(tmp3, sse4_lzcnt_to_mask_epi16(highest));
-	highest = ssse3_lzcnt_epi16(tmp4);
-	_mm_store_si128((__m128i*)dep2_highest, _mm_sub_epi16(_mm_set1_epi16(15), highest));
-	tmp4 = _mm_xor_si128(tmp4, sse4_lzcnt_to_mask_epi16(highest));
 
+	__m256i depmask = _mm256_load_si256((const __m256i*)scratch->deps + (val & 0xf)*4);
+	depmask = _mm256_xor_si256(depmask,
+		_mm256_load_si256((const __m256i*)(scratch->deps + ((val << 3) & 0x780)) + 1)
+	);
+	depmask = _mm256_xor_si256(depmask,
+		_mm256_load_si256((const __m256i*)(scratch->deps + ((val >> 1) & 0x780)) + 2)
+	);
+	depmask = _mm256_xor_si256(depmask,
+		_mm256_load_si256((const __m256i*)(scratch->deps + ((val >> 5) & 0x780)) + 3)
+	);
 
-	ALIGN_TO(16, uint16_t memDeps[8]);
-	_mm_store_si128((__m128i*)memDeps, _mm_or_si128(
-		_mm_and_si128(tmp3, _mm_set1_epi16(7)),
-		_mm_slli_epi16(_mm_and_si128(tmp4, _mm_set1_epi16(7)), 3)
-	));
-	
-	ALIGN_TO(16, uint8_t deps1[16]);
-	ALIGN_TO(16, uint8_t deps2[16]);
-	tmp3 = _mm_srli_epi16(tmp3, 3);
-	tmp4 = _mm_srli_epi16(tmp4, 3);
-	tmp3 = _mm_blendv_epi8(_mm_add_epi16(tmp3, tmp3), _mm_and_si128(tmp3, _mm_set1_epi8(0x7f)), _mm_set1_epi16(0xff));
-	tmp4 = _mm_blendv_epi8(_mm_add_epi16(tmp4, tmp4), _mm_and_si128(tmp4, _mm_set1_epi8(0x7f)), _mm_set1_epi16(0xff));
-	_mm_store_si128((__m128i*)deps1, tmp3);
-	_mm_store_si128((__m128i*)deps2, tmp4);
-	
-	
+	ALIGN_TO(16, uint16_t d1[8]);
+	ALIGN_TO(16, uint16_t d2[8]);
+	_mm_store_si128((__m128i*)d1, _mm256_castsi256_si128(depmask));
+	_mm_store_si128((__m128i*)d2, _mm256_extracti128_si256(depmask, 1));
+
 	if(prefetch) {
 		jitptr += _jit_add_i(jitptr, SI, 256);
-		jitptr += _jit_prefetch_m(jitptr, prefetch, SI, -128);
-		jitptr += _jit_prefetch_m(jitptr, prefetch, SI, -64);
-		jitptr += _jit_prefetch_m(jitptr, prefetch, SI, 0);
-		jitptr += _jit_prefetch_m(jitptr, prefetch, SI, 64);
+		jitptr += _jit_prefetch_m(jitptr, (uint_fast8_t)prefetch, SI, -128);
+		jitptr += _jit_prefetch_m(jitptr, (uint_fast8_t)prefetch, SI, -64);
+		jitptr += _jit_prefetch_m(jitptr, (uint_fast8_t)prefetch, SI, 0);
+		jitptr += _jit_prefetch_m(jitptr, (uint_fast8_t)prefetch, SI, 64);
 	}
-	
-	
-	// TODO: optimize these
-	#undef _LD_DQA
-	#define _LD_DQA(yreg, mreg, offs) \
-		jitptr += _jit_vmovdqa_load(jitptr, yreg, mreg, offs)
-	#undef _ST_DQA
-	#define _ST_DQA(mreg, offs, yreg) \
-		jitptr += _jit_vmovdqa_store(jitptr, mreg, offs, yreg)
-	
-	//_jit_pxor_r(jit, r2, r1)
-	/*
-	#define _PXOR_R_(r2, r1, tr) \
-		write32(jitptr, (0xC0EF0F66 + ((r2) <<27) + ((r1) <<24)) ^ (tr))
-	#define _PXOR_R(r2, r1) \
-		_PXOR_R_(r2, r1, 0); \
-		jitptr += 4
-	#define _C_PXOR_R(r2, r1, c) \
-		_PXOR_R_(r2, r1, 0); \
-		jitptr += (c)<<2
-	*/
-	#undef _PXOR_R
-	#define _PXOR_R(r2, r1) jitptr += _jit_vpxor_r(jitptr, r2, r2, r1)
-	#undef _C_PXOR_R
-	#define _C_PXOR_R(rD, r2, r1, c) jitptr += _jit_vpxor_r(jitptr, rD, r2, r1) & -(c)
-	
-	/* generate code */
+
 	if(mode == XORDEP_JIT_MODE_MULADD) {
-		for(bit=0; bit<8; bit++) {
-			int destOffs = (bit<<6)-128;
-			int destOffs2 = destOffs+32;
-			uint8_t common_reg;
-			
-			/* if there's a higest bit set, do a VPXOR-load, otherwise, regular load + VPXOR-load */
-			if(dep1_highest[bit] > 2) {
-				jitptr += _jit_vpxor_m(jitptr, 0, (uint_fast8_t)dep1_highest[bit], DX, destOffs);
-			} else {
-				_LD_DQA(0, DX, destOffs);
-				if(dep1_highest[bit] >= 0)
-					jitptr += _jit_vpxor_m(jitptr, 0, 0, AX, dep1_highest[bit]*32-128);
-			}
-			if(dep2_highest[bit] > 2) {
-				jitptr += _jit_vpxor_m(jitptr, 1, (uint_fast8_t)dep2_highest[bit], DX, destOffs2);
-			} else {
-				_LD_DQA(1, DX, destOffs2);
-				if(dep2_highest[bit] >= 0)
-					jitptr += _jit_vpxor_m(jitptr, 1, 1, AX, dep2_highest[bit]*32-128);
-			}
-			
-			/* for common mask, if two lowest bits available, do VPXOR, else if only one, just XOR at end (consider no common mask optimization to eliminate this case) */
-			common_reg = xor_write_avx_load_part(&jitptr, 2, common_lowest[bit], common_highest[bit]);
-			
+		for(unsigned bit=0; bit<8; bit++) {
+			int32_t destOffs = (int32_t)(bit << 6) - 128;
+			int32_t destOffs2 = destOffs + 32;
+			uint16_t m1 = d1[bit];
+			uint16_t m2 = d2[bit];
+			uint16_t common = m1 & m2;
+			m1 &= (uint16_t)~common;
+			m2 &= (uint16_t)~common;
 
-			_mm_storeu_si128((__m128i*)jitptr, _mm_load_si128(&xor256_jit_clut_code1[memDeps[bit]]));
-			jitptr += xor256_jit_clut_info_mem[memDeps[bit]];
+			/* Seed ymm0 / ymm1 with dst load, fusing first reg bit when available */
+			uint16_t m1_hi = m1 & 0xfff8u;
+			if(m1_hi) {
+				uint32_t b = xor256_tzcnt16(m1_hi);
+				m1 &= (uint16_t)~(1u << b);
+				jitptr += _jit_vpxor_m(jitptr, 0, (uint_fast8_t)b, DX, destOffs);
+			} else {
+				jitptr += _jit_vmovdqa_load(jitptr, 0, DX, destOffs);
+			}
 
-			jitptr += xor_write_avx_main_part(jitptr, deps1[bit*2], deps2[bit*2], 0);
-			jitptr += xor_write_avx_main_part(jitptr, deps1[bit*2+1], deps2[bit*2+1], 1);
-			
-			_C_PXOR_R(0, common_reg, 0, common_lowest[bit] < 16);
-			_C_PXOR_R(1, common_reg, 1, common_lowest[bit] < 16);
-			
-			_ST_DQA(DX, destOffs, 0);
-			_ST_DQA(DX, destOffs2, 1);
+			uint16_t m2_hi = m2 & 0xfff8u;
+			if(m2_hi) {
+				uint32_t b = xor256_tzcnt16(m2_hi);
+				m2 &= (uint16_t)~(1u << b);
+				jitptr += _jit_vpxor_m(jitptr, 1, (uint_fast8_t)b, DX, destOffs2);
+			} else {
+				jitptr += _jit_vmovdqa_load(jitptr, 1, DX, destOffs2);
+			}
+
+			/* Full common_mask extraction into ymm2 (or direct reg if single bit >= 3) */
+			uint8_t common_reg = 2;
+			if(common) {
+				common_reg = xor_write_avx_load_dep_mask(&jitptr, 2, common, 1);
+			}
+
+			xor_write_avx_xor_dep_mask(&jitptr, 0, m1);
+			xor_write_avx_xor_dep_mask(&jitptr, 1, m2);
+
+			if(common) {
+				jitptr += _jit_vpxor_r(jitptr, 0, 0, common_reg);
+				jitptr += _jit_vpxor_r(jitptr, 1, 1, common_reg);
+			}
+
+			jitptr += _jit_vmovdqa_store(jitptr, DX, destOffs, 0);
+			jitptr += _jit_vmovdqa_store(jitptr, DX, destOffs2, 1);
 		}
 	} else {
-		for(bit=0; bit<8; bit++) {
-			int destOffs = (bit<<6)-128;
-			int destOffs2 = destOffs+32;
-			uint8_t common_reg, reg1, reg2;
-			
-			reg1 = xor_write_avx_load_part(&jitptr, 0, dep1_lowest[bit], dep1_highest[bit]);
-			reg2 = xor_write_avx_load_part(&jitptr, 1, dep2_lowest[bit], dep2_highest[bit]);
-			common_reg = xor_write_avx_load_part(&jitptr, 2, common_lowest[bit], common_highest[bit]);
-			
-			_mm_storeu_si128((__m128i*)jitptr, _mm_load_si128(&xor256_jit_clut_code1[memDeps[bit]]));
-			jitptr += xor256_jit_clut_info_mem[memDeps[bit]];
-			
-			jitptr += xor_write_avx_main_part(jitptr, deps1[bit*2], deps2[bit*2], 0);
-			jitptr += xor_write_avx_main_part(jitptr, deps1[bit*2+1], deps2[bit*2+1], 1);
-			
-			if(dep1_lowest[bit] < 16) {
-#ifdef XORDEP_AVX_XOR_OPTIMAL
-				if(common_lowest[bit] < 16) {
+		for(unsigned bit=0; bit<8; bit++) {
+			int32_t destOffs = (int32_t)(bit << 6) - 128;
+			int32_t destOffs2 = destOffs + 32;
+			uint16_t m1 = d1[bit];
+			uint16_t m2 = d2[bit];
+			uint16_t common = m1 & m2;
+			m1 &= (uint16_t)~common;
+			m2 &= (uint16_t)~common;
+
+			uint8_t reg1 = xor_write_avx_load_dep_mask(&jitptr, 0, m1, 1);
+			uint8_t reg2 = xor_write_avx_load_dep_mask(&jitptr, 1, m2, 1);
+			uint8_t common_reg = xor_write_avx_load_dep_mask(&jitptr, 2, common, 1);
+
+			if(m1) {
+				if(common) {
 					jitptr += _jit_vpxor_r(jitptr, 0, reg1, common_reg);
-					_ST_DQA(DX, destOffs, 0);
+					jitptr += _jit_vmovdqa_store(jitptr, DX, destOffs, 0);
 				} else {
-					_ST_DQA(DX, destOffs, reg1);
+					jitptr += _jit_vmovdqa_store(jitptr, DX, destOffs, reg1);
 				}
-#else
-				_C_PXOR_R(0, reg1, common_reg, common_lowest[bit] < 16);
-				_ST_DQA(DX, destOffs, 0);
-#endif
-			} else {
-				/* dep1 must be sourced from the common mask */
-				_ST_DQA(DX, destOffs, common_reg);
+			} else if(common) {
+				jitptr += _jit_vmovdqa_store(jitptr, DX, destOffs, common_reg);
 			}
-			if(dep2_lowest[bit] < 16) {
-#ifdef XORDEP_AVX_XOR_OPTIMAL
-				if(common_lowest[bit] < 16) {
+
+			if(m2) {
+				if(common) {
 					jitptr += _jit_vpxor_r(jitptr, 1, reg2, common_reg);
-					_ST_DQA(DX, destOffs2, 1);
+					jitptr += _jit_vmovdqa_store(jitptr, DX, destOffs2, 1);
 				} else {
-					_ST_DQA(DX, destOffs2, reg2);
+					jitptr += _jit_vmovdqa_store(jitptr, DX, destOffs2, reg2);
 				}
-#else
-				_C_PXOR_R(1, reg2, common_reg, common_lowest[bit] < 16);
-				_ST_DQA(DX, destOffs2, 1);
-#endif
-			} else {
-				_ST_DQA(DX, destOffs2, common_reg);
+			} else if(common) {
+				jitptr += _jit_vmovdqa_store(jitptr, DX, destOffs2, common_reg);
 			}
 		}
 	}
-	
-	/* cmp/jcc */
+
+	/* cmp rdx, rcx; jl rel32 */
 	write64(jitptr, 0x800FC03948 | (DX <<16) | (CX <<19) | ((uint64_t)JL <<32));
 	return jitptr+5;
 }
 
+static void xor_write_init_jit(uint8_t *jitCodeNorm, uint8_t *jitCodeInsitu, uint_fast16_t* sizeNorm, uint_fast16_t* sizeInsitu) {
+	if(jitCodeNorm) {
+		uint8_t *jitCodeStart = jitCodeNorm;
+		jitCodeNorm += _jit_add_i(jitCodeNorm, AX, 512);
+		jitCodeNorm += _jit_add_i(jitCodeNorm, DX, 512);
+		for(int i=3; i<16; i++) {
+			jitCodeNorm += _jit_vmovdqa_load(jitCodeNorm, i, AX, lshift32(i-4, 5));
+		}
+		if(sizeNorm) *sizeNorm = (uint_fast16_t)(jitCodeNorm-jitCodeStart);
+	}
+
+	if(jitCodeInsitu) {
+		uint8_t *jitCodeStart = jitCodeInsitu;
+		jitCodeInsitu += _jit_add_i(jitCodeInsitu, DX, 512);
+		for(int i=0; i<16; i++) {
+			jitCodeInsitu += _jit_vmovdqa_load(jitCodeInsitu, i, DX, lshift32(i-4, 5));
+		}
+		for(int i=0; i<3; i++) {
+			jitCodeInsitu += _jit_vmovdqa_store(jitCodeInsitu, AX, lshift32(i-4, 5), i);
+		}
+		if(sizeInsitu) *sizeInsitu = (uint_fast16_t)(jitCodeInsitu-jitCodeStart);
+	}
+}
+
 static HEDLEY_ALWAYS_INLINE void gf16_xor_jit_mul_avx2_base(const void *HEDLEY_RESTRICT scratch, void* dst, const void* src, size_t len, uint16_t coefficient, void *HEDLEY_RESTRICT mutScratch, const int mode, const int doPrefetch, const void* prefetch) {
-	jit_wx_pair* jit = (jit_wx_pair*)mutScratch;
-	gf16_xorjit_write_jit(scratch, coefficient, jit, mode, doPrefetch, &xor_write_jit_avx, scratch);
-	
+	UNUSED(mutScratch);
+	const uint32_t key = (uint32_t)coefficient | ((uint32_t)mode << 16) | ((uint32_t)(doPrefetch != 0) << 18) | (1u << 31);
+	const unsigned h = ((key * 0x9e3779b1u) >> 17) & (XOR256_TABLE_SIZE - 1);
+	uint32_t foundOff = 0;
+
+	struct gf16_xor256_shared_scratch* cache = (struct gf16_xor256_shared_scratch*)scratch;
+	const struct gf16_xor_scratch* info = &cache->base;
+
+	/* Lock-free fast path */
+	for(unsigned p=0; p<XOR256_MAX_PROBES; p++) {
+		struct gf16_xor256_entry* e = &cache->table[(h + p) & (XOR256_TABLE_SIZE - 1)];
+		uint32_t off = __atomic_load_n(&e->offset, __ATOMIC_ACQUIRE);
+		if(off == 0) break;
+		if(e->key == key) {
+			foundOff = off;
+			break;
+		}
+	}
+
+	int heldOverflowLock = 0;
+	if(!foundOff) {
+		xor256_lock(&cache->lock);
+		unsigned insertIdx = XOR256_TABLE_SIZE;
+		for(unsigned p=0; p<XOR256_MAX_PROBES; p++) {
+			unsigned idx = (h + p) & (XOR256_TABLE_SIZE - 1);
+			struct gf16_xor256_entry* e = &cache->table[idx];
+			if(e->offset == 0) {
+				insertIdx = idx;
+				break;
+			}
+			if(e->key == key) {
+				foundOff = e->offset;
+				break;
+			}
+		}
+		if(!foundOff) {
+			size_t codeOff = (cache->used + 31u) & ~(size_t)31u;
+			int canCache = (insertIdx < XOR256_TABLE_SIZE) && (codeOff + XOR256_SINGLE_MAX_CODE <= XOR256_POOL_SIZE);
+			if(!canCache) {
+				codeOff = XOR256_POOL_SIZE - XOR256_SINGLE_MAX_CODE;
+				heldOverflowLock = 1;
+			}
+			uint8_t* slotW = cache->pool->w + codeOff;
+			uint8_t* jitptr = slotW;
+			if(mode == XORDEP_JIT_MODE_MUL_INSITU) {
+				xor_write_init_jit(NULL, jitptr, NULL, NULL);
+				jitptr += info->codeStartInsitu;
+			} else {
+				xor_write_init_jit(jitptr, NULL, NULL, NULL);
+				jitptr += info->codeStart;
+			}
+			jitptr = (uint8_t*)xor_write_jit_avx(info, jitptr, coefficient, mode, doPrefetch);
+			write32(jitptr, (int32_t)(slotW - jitptr - 4));
+			jitptr[4] = 0xC3; /* ret */
+			jitptr += 5;
+			foundOff = (uint32_t)(codeOff + 1);
+			if(canCache) {
+				size_t used = codeOff + (size_t)(jitptr - slotW);
+				if(used > cache->used) cache->used = used;
+				cache->table[insertIdx].key = key;
+				__atomic_store_n(&cache->table[insertIdx].offset, foundOff, __ATOMIC_RELEASE);
+			}
+		}
+		if(!heldOverflowLock) xor256_unlock(&cache->lock);
+	}
+
+	void* fn = (uint8_t*)cache->pool->x + (foundOff - 1);
+
 	if(mode == XORDEP_JIT_MODE_MUL_INSITU) {
 		ALIGN_TO(32, __m256i spill[3]);
 		gf16_xor256_jit_stub(
@@ -397,7 +305,7 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_jit_mul_avx2_base(const void *HEDLEY_R
 			(intptr_t)dst + len - 384,
 			(intptr_t)dst - 384,
 			(intptr_t)prefetch - 128,
-			(uint8_t*)jit->x + XORDEP_JIT_SIZE/2
+			fn
 		);
 	} else {
 		gf16_xor256_jit_stub(
@@ -405,10 +313,11 @@ static HEDLEY_ALWAYS_INLINE void gf16_xor_jit_mul_avx2_base(const void *HEDLEY_R
 			(intptr_t)dst + len - 384,
 			(intptr_t)dst - 384,
 			(intptr_t)prefetch - 128,
-			jit->x
+			fn
 		);
 	}
-	
+
+	if(heldOverflowLock) xor256_unlock(&cache->lock);
 	_mm256_zeroupper();
 }
 #endif /* defined(__AVX2__) && defined(PLATFORM_AMD64) */
@@ -446,204 +355,296 @@ void gf16_xor_jit_muladd_prefetch_avx2(const void *HEDLEY_RESTRICT scratch, void
 }
 
 
-
 #if defined(__AVX2__) && defined(PLATFORM_AMD64)
-// extract top bits; interleaving of 16-bit words needed due to byte arrangement for pmovmskb
-static HEDLEY_ALWAYS_INLINE __m256i gf16_xor_finish_extract_bits(__m256i src) {
-	#define EXTRACT_BITS_NIBBLE(targVec, srcVec) { \
-		uint32_t mskA, mskB, mskC, mskD; \
-		mskD = _mm256_movemask_epi8(srcVec); \
-		srcVec = _mm256_add_epi8(srcVec, srcVec); \
-		mskC = _mm256_movemask_epi8(srcVec); \
-		srcVec = _mm256_add_epi8(srcVec, srcVec); \
-		mskB = _mm256_movemask_epi8(srcVec); \
-		srcVec = _mm256_add_epi8(srcVec, srcVec); \
-		mskA = _mm256_movemask_epi8(srcVec); \
-		targVec = _mm_cvtsi32_si128(mskA); \
-		targVec = _mm_insert_epi32(targVec, mskB, 1); \
-		targVec = _mm_insert_epi32(targVec, mskC, 2); \
-		targVec = _mm_insert_epi32(targVec, mskD, 3); \
-	}
-	__m128i words1, words2;
-	EXTRACT_BITS_NIBBLE(words1, src)
-	src = _mm256_add_epi8(src, src);
-	EXTRACT_BITS_NIBBLE(words2, src)
-	__m256i words = _mm256_inserti128_si256(_mm256_castsi128_si256(words2), words1, 1);
-	words = _mm256_shuffle_epi8(words, _mm256_set_epi32(
-		0x0f0e0b0a, 0x07060302, 0x0d0c0908, 0x05040100,
-		0x0f0e0b0a, 0x07060302, 0x0d0c0908, 0x05040100
-	));
-	return _mm256_permute4x64_epi64(words, _MM_SHUFFLE(3,1,2,0));
-	#undef EXTRACT_BITS_NIBBLE
+/*
+ * Pure-AVX2 vertical 8x8 bit-transpose (self-inverse delta-swap).
+ * Zero vpmovmskb instructions, zero scalar stores!
+ * Operates across 8 ymm registers in-place.
+ *
+ * For prepare: feed r[j] = byte j of words (7-j) -> r[p] receives bit (7-p) of words 0..7 (LSB = word 0, MSB = word 7).
+ * For finish:  feed r[p] = plane p (MSB = bit 7, LSB = bit 0) -> r[7-j] receives full byte of word j.
+ */
+static HEDLEY_ALWAYS_INLINE void xor256_bit_transpose_8x8(
+	__m256i* r0, __m256i* r1, __m256i* r2, __m256i* r3,
+	__m256i* r4, __m256i* r5, __m256i* r6, __m256i* r7
+) {
+	const __m256i m55 = _mm256_set1_epi8(0x55);
+	const __m256i m33 = _mm256_set1_epi8(0x33);
+	const __m256i m0f = _mm256_set1_epi8(0x0f);
+	__m256i t;
+
+	/* Stage 1: d = 1 (use vpaddb for shift-left-by-1 to offload shift ports on Zen 3/4) */
+#define XSWAP1(a, b, m) \
+	t = _mm256_and_si256(_mm256_xor_si256(a, _mm256_srli_epi16(b, 1)), m); \
+	a = _mm256_xor_si256(a, t); \
+	b = _mm256_xor_si256(b, _mm256_add_epi8(t, t))
+#define XSWAP(a, b, s, m) \
+	t = _mm256_and_si256(_mm256_xor_si256(a, _mm256_srli_epi16(b, s)), m); \
+	a = _mm256_xor_si256(a, t); \
+	b = _mm256_xor_si256(b, _mm256_slli_epi16(t, s))
+
+	XSWAP1(*r0, *r1, m55);
+	XSWAP1(*r2, *r3, m55);
+	XSWAP1(*r4, *r5, m55);
+	XSWAP1(*r6, *r7, m55);
+
+	/* Stage 2: d = 2 */
+	XSWAP(*r0, *r2, 2, m33);
+	XSWAP(*r1, *r3, 2, m33);
+	XSWAP(*r4, *r6, 2, m33);
+	XSWAP(*r5, *r7, 2, m33);
+
+	/* Stage 3: d = 4 */
+	XSWAP(*r0, *r4, 4, m0f);
+	XSWAP(*r1, *r5, 4, m0f);
+	XSWAP(*r2, *r6, 4, m0f);
+	XSWAP(*r3, *r7, 4, m0f);
+#undef XSWAP
+#undef XSWAP1
 }
 
-static HEDLEY_ALWAYS_INLINE void gf16_xor_finish_extract_bits_store(uint32_t* dst, __m256i src) {
-	__m256i srcShifted = _mm256_add_epi8(src, src);
-	__m256i lane = _mm256_inserti128_si256(srcShifted, _mm256_castsi256_si128(src), 1);
-	write32(dst+3, _mm256_movemask_epi8(lane));
-	lane = _mm256_slli_epi16(lane, 2);
-	write32(dst+2, _mm256_movemask_epi8(lane));
-	lane = _mm256_slli_epi16(lane, 2);
-	write32(dst+1, _mm256_movemask_epi8(lane));
-	lane = _mm256_slli_epi16(lane, 2);
-	write32(dst+0, _mm256_movemask_epi8(lane));
-	
-	lane = _mm256_permute2x128_si256(srcShifted, src, 0x31);
-	write32(dst+7, _mm256_movemask_epi8(lane));
-	lane = _mm256_slli_epi16(lane, 2);
-	write32(dst+6, _mm256_movemask_epi8(lane));
-	lane = _mm256_slli_epi16(lane, 2);
-	write32(dst+5, _mm256_movemask_epi8(lane));
-	lane = _mm256_slli_epi16(lane, 2);
-	write32(dst+4, _mm256_movemask_epi8(lane));
+static HEDLEY_ALWAYS_INLINE __m256i xor256_load_pair(const uint8_t* src, int j) {
+	return _mm256_inserti128_si256(
+		_mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)(src + 16*j))),
+		_mm_loadu_si128((const __m128i*)(src + 16*(j+16))),
+		1
+	);
 }
 
-#define LOAD_HALVES(a, b, upper) \
-	_mm256_inserti128_si256( \
-		_mm256_castsi128_si256(_mm_load_si128((__m128i*)(_src + 120 + upper*4 - (a)*8))), \
-		_mm_load_si128((__m128i*)(_src + 120 + upper*4 - (b)*8)), \
-		1 \
-	)
-#define LOAD_X4(offs, dst1, dst2, upper) { \
-	__m256i in1 = LOAD_HALVES(offs+0, offs+8, upper); /* 88888888 00000000 */ \
-	__m256i in2 = LOAD_HALVES(offs+1, offs+9, upper); /* 99999999 11111111 */ \
-	dst1 = _mm256_unpacklo_epi8(in1, in2); /* 98989898 10101010 */ \
-	dst2 = _mm256_unpackhi_epi8(in1, in2); \
+static HEDLEY_ALWAYS_INLINE void xor256_prep_byte_transpose_8(
+	__m256i v0, __m256i v1, __m256i v2, __m256i v3,
+	__m256i v4, __m256i v5, __m256i v6, __m256i v7,
+	__m256i* lo0, __m256i* lo1, __m256i* lo2, __m256i* lo3,
+	__m256i* hi0, __m256i* hi1, __m256i* hi2, __m256i* hi3
+) {
+	__m256i b0 = _mm256_unpacklo_epi8(v0, v1);
+	__m256i b1 = _mm256_unpackhi_epi8(v0, v1);
+	__m256i b2 = _mm256_unpacklo_epi8(v2, v3);
+	__m256i b3 = _mm256_unpackhi_epi8(v2, v3);
+	__m256i b4 = _mm256_unpacklo_epi8(v4, v5);
+	__m256i b5 = _mm256_unpackhi_epi8(v4, v5);
+	__m256i b6 = _mm256_unpacklo_epi8(v6, v7);
+	__m256i b7 = _mm256_unpackhi_epi8(v6, v7);
+
+	__m256i c0 = _mm256_unpacklo_epi16(b0, b2);
+	__m256i c1 = _mm256_unpackhi_epi16(b0, b2);
+	__m256i c2 = _mm256_unpacklo_epi16(b4, b6);
+	__m256i c3 = _mm256_unpackhi_epi16(b4, b6);
+	__m256i c4 = _mm256_unpacklo_epi16(b1, b3);
+	__m256i c5 = _mm256_unpackhi_epi16(b1, b3);
+	__m256i c6 = _mm256_unpacklo_epi16(b5, b7);
+	__m256i c7 = _mm256_unpackhi_epi16(b5, b7);
+
+	*lo0 = _mm256_unpacklo_epi32(c0, c2);
+	*lo1 = _mm256_unpackhi_epi32(c0, c2);
+	*lo2 = _mm256_unpacklo_epi32(c1, c3);
+	*lo3 = _mm256_unpackhi_epi32(c1, c3);
+	*hi0 = _mm256_unpacklo_epi32(c4, c6);
+	*hi1 = _mm256_unpackhi_epi32(c4, c6);
+	*hi2 = _mm256_unpacklo_epi32(c5, c7);
+	*hi3 = _mm256_unpackhi_epi32(c5, c7);
 }
 
-#define UNPACK_VECTS \
-	srcD0a = _mm256_unpacklo_epi16(srcW0, srcW2); /* ba98ba98 32103210 */ \
-	srcD0b = _mm256_unpackhi_epi16(srcW0, srcW2); \
-	srcD0c = _mm256_unpacklo_epi16(srcW1, srcW3); \
-	srcD0d = _mm256_unpackhi_epi16(srcW1, srcW3); \
-	srcD4a = _mm256_unpacklo_epi16(srcW4, srcW6); \
-	srcD4b = _mm256_unpackhi_epi16(srcW4, srcW6); \
-	srcD4c = _mm256_unpacklo_epi16(srcW5, srcW7); \
-	srcD4d = _mm256_unpackhi_epi16(srcW5, srcW7); \
-	 \
-	srcQa = _mm256_unpacklo_epi32(srcD0a, srcD4a); /* fedcba98 76543210 */ \
-	srcQb = _mm256_unpackhi_epi32(srcD0a, srcD4a); \
-	srcQc = _mm256_unpacklo_epi32(srcD0b, srcD4b); \
-	srcQd = _mm256_unpackhi_epi32(srcD0b, srcD4b); \
-	srcQe = _mm256_unpacklo_epi32(srcD0c, srcD4c); \
-	srcQf = _mm256_unpackhi_epi32(srcD0c, srcD4c); \
-	srcQg = _mm256_unpacklo_epi32(srcD0d, srcD4d); \
-	srcQh = _mm256_unpackhi_epi32(srcD0d, srcD4d); \
-	 \
-	srcQa = _mm256_permute4x64_epi64(srcQa, _MM_SHUFFLE(3,1,2,0)); /* fedcba9876543210 fedcba9876543210 */ \
-	srcQb = _mm256_permute4x64_epi64(srcQb, _MM_SHUFFLE(3,1,2,0)); \
-	srcQc = _mm256_permute4x64_epi64(srcQc, _MM_SHUFFLE(3,1,2,0)); \
-	srcQd = _mm256_permute4x64_epi64(srcQd, _MM_SHUFFLE(3,1,2,0)); \
-	srcQe = _mm256_permute4x64_epi64(srcQe, _MM_SHUFFLE(3,1,2,0)); \
-	srcQf = _mm256_permute4x64_epi64(srcQf, _MM_SHUFFLE(3,1,2,0)); \
-	srcQg = _mm256_permute4x64_epi64(srcQg, _MM_SHUFFLE(3,1,2,0)); \
-	srcQh = _mm256_permute4x64_epi64(srcQh, _MM_SHUFFLE(3,1,2,0))
+static HEDLEY_ALWAYS_INLINE void gf16_xor_prepare_block_avx2_impl(void* dst, const void* src) {
+	const uint8_t* _src = (const uint8_t*)src;
+	__m256i* _dst = (__m256i*)dst;
+	const __m256i shuf = _mm256_setr_epi8(
+		0,2,4,6,8,10,12,14, 1,3,5,7,9,11,13,15,
+		0,2,4,6,8,10,12,14, 1,3,5,7,9,11,13,15
+	);
+
+	/* First half: G[0..7] | G[16..23] */
+	__m256i dL0, dL1, dL2, dL3, dH0, dH1, dH2, dH3;
+	xor256_prep_byte_transpose_8(
+		_mm256_shuffle_epi8(xor256_load_pair(_src, 0), shuf),
+		_mm256_shuffle_epi8(xor256_load_pair(_src, 1), shuf),
+		_mm256_shuffle_epi8(xor256_load_pair(_src, 2), shuf),
+		_mm256_shuffle_epi8(xor256_load_pair(_src, 3), shuf),
+		_mm256_shuffle_epi8(xor256_load_pair(_src, 4), shuf),
+		_mm256_shuffle_epi8(xor256_load_pair(_src, 5), shuf),
+		_mm256_shuffle_epi8(xor256_load_pair(_src, 6), shuf),
+		_mm256_shuffle_epi8(xor256_load_pair(_src, 7), shuf),
+		&dL0, &dL1, &dL2, &dL3, &dH0, &dH1, &dH2, &dH3
+	);
+
+	/* Second half: G[8..15] | G[24..31] */
+	__m256i eL0, eL1, eL2, eL3, eH0, eH1, eH2, eH3;
+	xor256_prep_byte_transpose_8(
+		_mm256_shuffle_epi8(xor256_load_pair(_src, 8), shuf),
+		_mm256_shuffle_epi8(xor256_load_pair(_src, 9), shuf),
+		_mm256_shuffle_epi8(xor256_load_pair(_src, 10), shuf),
+		_mm256_shuffle_epi8(xor256_load_pair(_src, 11), shuf),
+		_mm256_shuffle_epi8(xor256_load_pair(_src, 12), shuf),
+		_mm256_shuffle_epi8(xor256_load_pair(_src, 13), shuf),
+		_mm256_shuffle_epi8(xor256_load_pair(_src, 14), shuf),
+		_mm256_shuffle_epi8(xor256_load_pair(_src, 15), shuf),
+		&eL0, &eL1, &eL2, &eL3, &eH0, &eH1, &eH2, &eH3
+	);
+
+	/* High byte planes (MSB first: dst[0..7]) */
+	__m256i h0 = _mm256_unpacklo_epi64(dH0, eH0);
+	__m256i h1 = _mm256_unpackhi_epi64(dH0, eH0);
+	__m256i h2 = _mm256_unpacklo_epi64(dH1, eH1);
+	__m256i h3 = _mm256_unpackhi_epi64(dH1, eH1);
+	__m256i h4 = _mm256_unpacklo_epi64(dH2, eH2);
+	__m256i h5 = _mm256_unpackhi_epi64(dH2, eH2);
+	__m256i h6 = _mm256_unpacklo_epi64(dH3, eH3);
+	__m256i h7 = _mm256_unpackhi_epi64(dH3, eH3);
+
+	/* Feed reversed so bit j of output byte = word j */
+	xor256_bit_transpose_8x8(&h7, &h6, &h5, &h4, &h3, &h2, &h1, &h0);
+
+	/* Low byte planes (dst[8..15]) */
+	__m256i l0 = _mm256_unpacklo_epi64(dL0, eL0);
+	__m256i l1 = _mm256_unpackhi_epi64(dL0, eL0);
+	__m256i l2 = _mm256_unpacklo_epi64(dL1, eL1);
+	__m256i l3 = _mm256_unpackhi_epi64(dL1, eL1);
+	__m256i l4 = _mm256_unpacklo_epi64(dL2, eL2);
+	__m256i l5 = _mm256_unpackhi_epi64(dL2, eL2);
+	__m256i l6 = _mm256_unpacklo_epi64(dL3, eL3);
+	__m256i l7 = _mm256_unpackhi_epi64(dL3, eL3);
+
+	xor256_bit_transpose_8x8(&l7, &l6, &l5, &l4, &l3, &l2, &l1, &l0);
+
+	/* All 512B already in registers -> safe for both in-situ and out-of-place */
+	_mm256_store_si256(_dst +  0, h7);
+	_mm256_store_si256(_dst +  1, h6);
+	_mm256_store_si256(_dst +  2, h5);
+	_mm256_store_si256(_dst +  3, h4);
+	_mm256_store_si256(_dst +  4, h3);
+	_mm256_store_si256(_dst +  5, h2);
+	_mm256_store_si256(_dst +  6, h1);
+	_mm256_store_si256(_dst +  7, h0);
+	_mm256_store_si256(_dst +  8, l7);
+	_mm256_store_si256(_dst +  9, l6);
+	_mm256_store_si256(_dst + 10, l5);
+	_mm256_store_si256(_dst + 11, l4);
+	_mm256_store_si256(_dst + 12, l3);
+	_mm256_store_si256(_dst + 13, l2);
+	_mm256_store_si256(_dst + 14, l1);
+	_mm256_store_si256(_dst + 15, l0);
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_prepare_block_avx2(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src) {
+	gf16_xor_prepare_block_avx2_impl(dst, src);
+}
+
+#ifdef PARPAR_INVERT_SUPPORT
+static HEDLEY_ALWAYS_INLINE void gf16_xor_prepare_block_insitu_avx2(void* dst, const void* src) {
+	assert(dst == src);
+	gf16_xor_prepare_block_avx2_impl(dst, src);
+}
+#endif
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_prepare_blocku_avx2(void* dst, const void* src, size_t remaining) {
+	uint8_t tmp[32*16] = {0};
+	memcpy(tmp, src, remaining);
+	gf16_xor_prepare_block_avx2_impl(dst, tmp);
+}
+
+static HEDLEY_ALWAYS_INLINE void xor256_finish_unpack_store(
+	__m256i* dst, int baseOffs,
+	__m256i w0, __m256i w1, __m256i w2, __m256i w3,
+	__m256i w4, __m256i w5, __m256i w6, __m256i w7
+) {
+	__m256i a0 = _mm256_unpacklo_epi16(w0, w1);
+	__m256i a1 = _mm256_unpackhi_epi16(w0, w1);
+	__m256i a2 = _mm256_unpacklo_epi16(w2, w3);
+	__m256i a3 = _mm256_unpackhi_epi16(w2, w3);
+	__m256i a4 = _mm256_unpacklo_epi16(w4, w5);
+	__m256i a5 = _mm256_unpackhi_epi16(w4, w5);
+	__m256i a6 = _mm256_unpacklo_epi16(w6, w7);
+	__m256i a7 = _mm256_unpackhi_epi16(w6, w7);
+
+	__m256i b0 = _mm256_unpacklo_epi32(a0, a2);
+	__m256i b1 = _mm256_unpackhi_epi32(a0, a2);
+	__m256i b2 = _mm256_unpacklo_epi32(a1, a3);
+	__m256i b3 = _mm256_unpackhi_epi32(a1, a3);
+	__m256i b4 = _mm256_unpacklo_epi32(a4, a6);
+	__m256i b5 = _mm256_unpackhi_epi32(a4, a6);
+	__m256i b6 = _mm256_unpacklo_epi32(a5, a7);
+	__m256i b7 = _mm256_unpackhi_epi32(a5, a7);
+
+	__m256i g0 = _mm256_unpacklo_epi64(b0, b4);
+	__m256i g1 = _mm256_unpackhi_epi64(b0, b4);
+	__m256i g2 = _mm256_unpacklo_epi64(b1, b5);
+	__m256i g3 = _mm256_unpackhi_epi64(b1, b5);
+	__m256i g4 = _mm256_unpacklo_epi64(b2, b6);
+	__m256i g5 = _mm256_unpackhi_epi64(b2, b6);
+	__m256i g6 = _mm256_unpacklo_epi64(b3, b7);
+	__m256i g7 = _mm256_unpackhi_epi64(b3, b7);
+
+	/* Unaligned-safe for user dst buffers */
+	_mm256_storeu_si256(dst + baseOffs + 0, _mm256_permute2x128_si256(g0, g1, 0x20));
+	_mm256_storeu_si256(dst + baseOffs + 1, _mm256_permute2x128_si256(g2, g3, 0x20));
+	_mm256_storeu_si256(dst + baseOffs + 2, _mm256_permute2x128_si256(g4, g5, 0x20));
+	_mm256_storeu_si256(dst + baseOffs + 3, _mm256_permute2x128_si256(g6, g7, 0x20));
+	_mm256_storeu_si256(dst + baseOffs + 8, _mm256_permute2x128_si256(g0, g1, 0x31));
+	_mm256_storeu_si256(dst + baseOffs + 9, _mm256_permute2x128_si256(g2, g3, 0x31));
+	_mm256_storeu_si256(dst + baseOffs + 10, _mm256_permute2x128_si256(g4, g5, 0x31));
+	_mm256_storeu_si256(dst + baseOffs + 11, _mm256_permute2x128_si256(g6, g7, 0x31));
+}
+
+static HEDLEY_ALWAYS_INLINE void gf16_xor_finish_block_avx2_impl(void* dst, const void* src) {
+	const __m256i* _src = (const __m256i*)src;
+	__m256i* _dst = (__m256i*)dst;
+
+	__m256i h0 = _mm256_load_si256(_src +  0);
+	__m256i h1 = _mm256_load_si256(_src +  1);
+	__m256i h2 = _mm256_load_si256(_src +  2);
+	__m256i h3 = _mm256_load_si256(_src +  3);
+	__m256i h4 = _mm256_load_si256(_src +  4);
+	__m256i h5 = _mm256_load_si256(_src +  5);
+	__m256i h6 = _mm256_load_si256(_src +  6);
+	__m256i h7 = _mm256_load_si256(_src +  7);
+
+	__m256i l0 = _mm256_load_si256(_src +  8);
+	__m256i l1 = _mm256_load_si256(_src +  9);
+	__m256i l2 = _mm256_load_si256(_src + 10);
+	__m256i l3 = _mm256_load_si256(_src + 11);
+	__m256i l4 = _mm256_load_si256(_src + 12);
+	__m256i l5 = _mm256_load_si256(_src + 13);
+	__m256i l6 = _mm256_load_si256(_src + 14);
+	__m256i l7 = _mm256_load_si256(_src + 15);
+
+	xor256_bit_transpose_8x8(&h0, &h1, &h2, &h3, &h4, &h5, &h6, &h7);
+	xor256_bit_transpose_8x8(&l0, &l1, &l2, &l3, &l4, &l5, &l6, &l7);
+
+	xor256_finish_unpack_store(_dst, 0,
+		_mm256_unpacklo_epi8(l7, h7),
+		_mm256_unpacklo_epi8(l6, h6),
+		_mm256_unpacklo_epi8(l5, h5),
+		_mm256_unpacklo_epi8(l4, h4),
+		_mm256_unpacklo_epi8(l3, h3),
+		_mm256_unpacklo_epi8(l2, h2),
+		_mm256_unpacklo_epi8(l1, h1),
+		_mm256_unpacklo_epi8(l0, h0)
+	);
+	xor256_finish_unpack_store(_dst, 4,
+		_mm256_unpackhi_epi8(l7, h7),
+		_mm256_unpackhi_epi8(l6, h6),
+		_mm256_unpackhi_epi8(l5, h5),
+		_mm256_unpackhi_epi8(l4, h4),
+		_mm256_unpackhi_epi8(l3, h3),
+		_mm256_unpackhi_epi8(l2, h2),
+		_mm256_unpackhi_epi8(l1, h1),
+		_mm256_unpackhi_epi8(l0, h0)
+	);
+}
+
 void gf16_xor_finish_block_avx2(void *HEDLEY_RESTRICT dst) {
-	uint32_t* _dst = (uint32_t*)dst;
-	const uint32_t* _src = _dst;
-	
-	__m256i srcW0, srcW1, srcW2, srcW3, srcW4, srcW5, srcW6, srcW7;
-	__m256i srcD0a, srcD0b, srcD0c, srcD0d, srcD4a, srcD4b, srcD4c, srcD4d;
-	__m256i srcQa, srcQb, srcQc, srcQd, srcQe, srcQf, srcQg, srcQh;
-	
-	// load 16x 128-bit inputs
-	LOAD_X4(0, srcW0, srcW1, 0)
-	LOAD_X4(2, srcW2, srcW3, 0)
-	LOAD_X4(4, srcW4, srcW5, 0)
-	LOAD_X4(6, srcW6, srcW7, 0)
-	
-	// interleave bytes in all 8 vectors
-	UNPACK_VECTS;
-	
-	// save extracted bits (can't write these yet as they'd overwrite the next round)
-	__m256i dstA = gf16_xor_finish_extract_bits(srcQa);
-	__m256i dstB = gf16_xor_finish_extract_bits(srcQb);
-	__m256i dstC = gf16_xor_finish_extract_bits(srcQc);
-	__m256i dstD = gf16_xor_finish_extract_bits(srcQd);
-	__m256i dstE = gf16_xor_finish_extract_bits(srcQe);
-	__m256i dstF = gf16_xor_finish_extract_bits(srcQf);
-	__m256i dstG = gf16_xor_finish_extract_bits(srcQg);
-	__m256i dstH = gf16_xor_finish_extract_bits(srcQh);
-	
-	
-	// load second half & store saved data once relevant stuff read
-	LOAD_X4(6, srcW6, srcW7, 1)
-	_mm256_store_si256((__m256i*)(_dst +  0), dstA);
-	_mm256_store_si256((__m256i*)(_dst +  8), dstB);
-	LOAD_X4(4, srcW4, srcW5, 1)
-	_mm256_store_si256((__m256i*)(_dst + 16), dstC);
-	_mm256_store_si256((__m256i*)(_dst + 24), dstD);
-	LOAD_X4(2, srcW2, srcW3, 1)
-	_mm256_store_si256((__m256i*)(_dst + 32), dstE);
-	_mm256_store_si256((__m256i*)(_dst + 40), dstF);
-	LOAD_X4(0, srcW0, srcW1, 1)
-	_mm256_store_si256((__m256i*)(_dst + 48), dstG);
-	_mm256_store_si256((__m256i*)(_dst + 56), dstH);
-	
-	UNPACK_VECTS;
-	
-	gf16_xor_finish_extract_bits_store(_dst + 64 +  0, srcQa);
-	gf16_xor_finish_extract_bits_store(_dst + 64 +  8, srcQb);
-	gf16_xor_finish_extract_bits_store(_dst + 64 + 16, srcQc);
-	gf16_xor_finish_extract_bits_store(_dst + 64 + 24, srcQd);
-	gf16_xor_finish_extract_bits_store(_dst + 64 + 32, srcQe);
-	gf16_xor_finish_extract_bits_store(_dst + 64 + 40, srcQf);
-	gf16_xor_finish_extract_bits_store(_dst + 64 + 48, srcQg);
-	gf16_xor_finish_extract_bits_store(_dst + 64 + 56, srcQh);
+	gf16_xor_finish_block_avx2_impl(dst, dst);
 }
+
 void gf16_xor_finish_copy_block_avx2(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src) {
-	uint32_t* _dst = (uint32_t*)dst;
-	const uint32_t* _src = (uint32_t*)src;
-	
-	__m256i srcW0, srcW1, srcW2, srcW3, srcW4, srcW5, srcW6, srcW7;
-	__m256i srcD0a, srcD0b, srcD0c, srcD0d, srcD4a, srcD4b, srcD4c, srcD4d;
-	__m256i srcQa, srcQb, srcQc, srcQd, srcQe, srcQf, srcQg, srcQh;
-	
-	// load 16x 128-bit inputs
-	LOAD_X4(0, srcW0, srcW1, 0)
-	LOAD_X4(2, srcW2, srcW3, 0)
-	LOAD_X4(4, srcW4, srcW5, 0)
-	LOAD_X4(6, srcW6, srcW7, 0)
-	
-	// interleave bytes in all 8 vectors
-	UNPACK_VECTS;
-	
-	// save extracted bits
-	gf16_xor_finish_extract_bits_store(_dst +  0, srcQa);
-	gf16_xor_finish_extract_bits_store(_dst +  8, srcQb);
-	gf16_xor_finish_extract_bits_store(_dst + 16, srcQc);
-	gf16_xor_finish_extract_bits_store(_dst + 24, srcQd);
-	gf16_xor_finish_extract_bits_store(_dst + 32, srcQe);
-	gf16_xor_finish_extract_bits_store(_dst + 40, srcQf);
-	gf16_xor_finish_extract_bits_store(_dst + 48, srcQg);
-	gf16_xor_finish_extract_bits_store(_dst + 56, srcQh);
-	
-	
-	// load second half & store saved data once relevant stuff read
-	LOAD_X4(0, srcW0, srcW1, 1)
-	LOAD_X4(2, srcW2, srcW3, 1)
-	LOAD_X4(4, srcW4, srcW5, 1)
-	LOAD_X4(6, srcW6, srcW7, 1)
-	
-	UNPACK_VECTS;
-	
-	gf16_xor_finish_extract_bits_store(_dst + 64 +  0, srcQa);
-	gf16_xor_finish_extract_bits_store(_dst + 64 +  8, srcQb);
-	gf16_xor_finish_extract_bits_store(_dst + 64 + 16, srcQc);
-	gf16_xor_finish_extract_bits_store(_dst + 64 + 24, srcQd);
-	gf16_xor_finish_extract_bits_store(_dst + 64 + 32, srcQe);
-	gf16_xor_finish_extract_bits_store(_dst + 64 + 40, srcQf);
-	gf16_xor_finish_extract_bits_store(_dst + 64 + 48, srcQg);
-	gf16_xor_finish_extract_bits_store(_dst + 64 + 56, srcQh);
+	gf16_xor_finish_block_avx2_impl(dst, src);
 }
+
 void gf16_xor_finish_copy_blocku_avx2(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t bytes) {
-	uint16_t block[256];
-	gf16_xor_finish_copy_block_avx2(block, src);
+	ALIGN_TO(32, uint16_t block[256]);
+	gf16_xor_finish_block_avx2_impl(block, src);
 	memcpy(dst, block, bytes);
 }
-#undef UNPACK_VECTS
-#undef LOAD_HALVES
-#undef LOAD_X4
 #endif
 
 
@@ -678,46 +679,27 @@ GF_FINISH_PACKED_FUNCS_STUB(gf16_xor, _avx2)
 
 
 #if defined(__AVX2__) && defined(PLATFORM_AMD64)
-static void xor_write_init_jit(uint8_t *jitCodeNorm, uint8_t *jitCodeInsitu, uint_fast16_t* sizeNorm, uint_fast16_t* sizeInsitu) {
-	uint8_t *jitCodeStart = jitCodeNorm;
-	jitCodeNorm += _jit_add_i(jitCodeNorm, AX, 512);
-	jitCodeNorm += _jit_add_i(jitCodeNorm, DX, 512);
-	
-	/* only 64-bit supported*/
-	for(int i=3; i<16; i++) {
-		jitCodeNorm += _jit_vmovdqa_load(jitCodeNorm, i, AX, lshift32(i-4, 5));
-	}
-	if(sizeNorm) *sizeNorm = (uint_fast16_t)(jitCodeNorm-jitCodeStart);
-	
-	
-	jitCodeStart = jitCodeInsitu;
-	jitCodeInsitu += _jit_add_i(jitCodeInsitu, DX, 512);
-	
-	for(int i=0; i<16; i++) {
-		jitCodeInsitu += _jit_vmovdqa_load(jitCodeInsitu, i, DX, lshift32(i-4, 5));
-	}
-	for(int i=0; i<3; i++) {
-		jitCodeInsitu += _jit_vmovdqa_store(jitCodeInsitu, AX, lshift32(i-4, 5), i);
-	}
-	if(sizeInsitu) *sizeInsitu = (uint_fast16_t)(jitCodeInsitu-jitCodeStart);
-}
-
 # include "gf16_bitdep_init_avx2.h"
 #endif
 
 
 void* gf16_xor_jit_init_avx2(int polynomial, int jitOptStrat) {
 #if defined(__AVX2__) && defined(PLATFORM_AMD64)
-	struct gf16_xor_scratch* ret;
+	struct gf16_xor256_shared_scratch* ret;
 	uint8_t tmpCode[XORDEP_JIT_CODE_SIZE];
-	
-	ALIGN_ALLOC(ret, sizeof(struct gf16_xor_scratch), 32);
-	gf16_bitdep_init256(ret->deps, polynomial, 0);
-	
-	gf16_xor_create_jit_lut_avx2();
-	
-	ret->jitOptStrat = jitOptStrat;
-	xor_write_init_jit(tmpCode, tmpCode, &(ret->codeStart), &(ret->codeStartInsitu));
+
+	ALIGN_ALLOC(ret, sizeof(struct gf16_xor256_shared_scratch), 32);
+	if(!ret) return NULL;
+	memset(ret, 0, sizeof(struct gf16_xor256_shared_scratch));
+
+	ret->pool = jit_alloc(XOR256_POOL_SIZE);
+	if(!ret->pool) {
+		ALIGN_FREE(ret);
+		return NULL;
+	}
+	gf16_bitdep_init256(ret->base.deps, polynomial, 0);
+	ret->base.jitOptStrat = jitOptStrat;
+	xor_write_init_jit(tmpCode, tmpCode, &(ret->base.codeStart), &(ret->base.codeStartInsitu));
 	return ret;
 #else
 	UNUSED(polynomial); UNUSED(jitOptStrat);
@@ -725,15 +707,17 @@ void* gf16_xor_jit_init_avx2(int polynomial, int jitOptStrat) {
 #endif
 }
 
-void* gf16_xor_jit_init_mut_avx2() {
+void gf16_xor_jit_free_avx2(void* scratch) {
 #if defined(__AVX2__) && defined(PLATFORM_AMD64)
-	jit_wx_pair *jitCode = jit_alloc(XORDEP_JIT_SIZE);
-	if(!jitCode) return NULL;
-	xor_write_init_jit(jitCode->w, (uint8_t*)jitCode->w + XORDEP_JIT_SIZE/2, NULL, NULL);
-	return jitCode;
+	if(!scratch) return;
+	struct gf16_xor256_shared_scratch* cache = (struct gf16_xor256_shared_scratch*)scratch;
+	if(cache->pool) jit_free(cache->pool);
+	ALIGN_FREE(cache);
 #else
-	return NULL;
+	UNUSED(scratch);
 #endif
 }
 
-
+void* gf16_xor_jit_init_mut_avx2() {
+	return NULL;
+}
