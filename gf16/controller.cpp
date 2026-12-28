@@ -172,6 +172,16 @@ template<typename T>
 bool PAR2Proc::_addInput(const void* buffer, size_t size, uint16_t inputRef, T inputNumOrCoeffs, bool flush, const PAR2ProcPlainCb& cb) {
 	IF_LIBUV(assert(!endSignalled));
 	
+	// Preflight all participating backends so we never partially accept an input buffer
+	// into one backend while returning false (which could let callers free the buffer early).
+	for(const auto& backend : backends) {
+		if(backend.currentOffset >= size) continue;
+		size_t amount = (std::min)(size-backend.currentOffset, backend.currentSliceSize);
+		if(amount == 0) continue;
+		if(backend.added.find(inputRef) == backend.added.end() && backend.be->canAdd() == PROC_ADD_FULL)
+			return false;
+	}
+
 	auto cbRef = addCbRefs.find(inputRef);
 	if(cbRef != addCbRefs.end()) {
 		cbRef->second.cb = cb;
@@ -252,6 +262,12 @@ PAR2FutureList PAR2Proc::addInput(const void* buffer, size_t size, const uint16_
 bool PAR2Proc::dummyInput(size_t size, uint16_t inputNum, bool flush) {
 	IF_LIBUV(assert(!endSignalled));
 	
+	for(const auto& backend : backends) {
+		if(backend.currentOffset >= size || backend.currentSliceSize == 0) continue;
+		if(backend.added.find(inputNum) == backend.added.end() && backend.be->canAdd() == PROC_ADD_FULL)
+			return false;
+	}
+
 	bool success = true;
 	for(auto& backend : backends) {
 		if(backend.currentOffset >= size || backend.currentSliceSize == 0) continue;

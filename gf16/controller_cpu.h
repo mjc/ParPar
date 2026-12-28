@@ -2,11 +2,21 @@
 #define __GF16_CONTROLLER_CPU
 
 #include "controller.h"
+#include "cpu_topology.h"
 #include <atomic>
 #include <mutex>
 #include "threadqueue.h"
 
 #include "gf16mul.h"
+
+struct PAR2ProcCPUDomainSlice {
+	size_t offset;
+	size_t size;
+	int threads;
+	std::vector<int> cpus;
+	size_t l2Size;
+	size_t l3Size;
+};
 
 
 class PAR2ProcCPUStaging : public IPAR2ProcStaging {
@@ -30,10 +40,12 @@ private:
 	size_t alignedCurrentSliceSize; // memory used for current slice chunk (<=alignedSliceSize)
 	
 	int numThreads;
+	std::vector<int> cpuAffinity;
 	std::vector<std::unique_ptr<MessageThread>> thWorkers; // main processing worker threads
 	
 	Galois16Mul* gf;
-	size_t chunkLen; // loop tiling size
+	size_t targetChunkLen; // requested or ideal loop tiling size
+	size_t chunkLen; // effective loop tiling size for currentSliceSize
 	size_t numChunks;
 	unsigned alignment;
 	unsigned stride;
@@ -111,6 +123,18 @@ public:
 	}
 	
 	void setNumThreads(int threads);
+	// Must be called before worker/transfer threads start; returns false if already started.
+	bool setCpuAffinity(const std::vector<int>& cpus);
+	inline const std::vector<int>& getCpuAffinity() const {
+		return cpuAffinity;
+	}
+	static std::vector<PAR2ProcCPUDomainSlice> planDomainSlicesForDomains(
+		const std::vector<CpuCacheDomain>& domains,
+		size_t sliceOffset, size_t sliceSize, int totalThreads = -1, size_t minSlicePerDomain = 65536
+	);
+	static std::vector<PAR2ProcCPUDomainSlice> planDomainSlices(
+		size_t sliceOffset, size_t sliceSize, int totalThreads = -1, size_t minSlicePerDomain = 65536
+	);
 	inline int getNumThreads() const {
 		return numThreads;
 	}
