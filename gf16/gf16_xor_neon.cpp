@@ -1,7 +1,11 @@
 #include "gf16_xor_arm64.h"
 #ifdef GF16_ARM64_JIT
 
-static void gf16_xor_emit_neon(struct gf16_xor_arm64_code* code, unsigned base, unsigned lane, struct gf16_xor_arm64_mat* mat) {
+static void gf16_xor_emit_neon(
+	struct gf16_xor_arm64_code* code, unsigned base, unsigned lane, struct gf16_xor_arm64_mat* mat,
+	struct gf16_xor_arm64_carry* carry, const struct gf16_xor_arm64_mat* next
+) {
+	UNUSED(carry); UNUSED(next);
 	for(unsigned i=0; i<16; i+=2)
 		gf16_xor_arm64_load(code, base, lane+i, 16+i, 17+i);
 

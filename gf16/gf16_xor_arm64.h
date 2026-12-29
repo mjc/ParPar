@@ -10,7 +10,7 @@
 // Fixed cost: BTI + stack allocation + 4 saves + 8 destination loads +
 // 8 stores + 3 loop instructions + 4 restores + stack release + RET.
 // SET replaces 8 loads with 16 clears. Each source adds LDR, ADD, 8 LDP
-// and at most 16*16 EORs.
+// and at most 16*16 EORs. SHA3 needs <= 16*8 EOR3s plus <= 16 carry drains.
 #define GF16_XOR_ARM64_INTERLEAVE 12
 #define GF16_XOR_ARM64_BLOCK_SIZE 256
 #define GF16_XOR_ARM64_MAX_WORDS (31 + GF16_XOR_ARM64_INTERLEAVE * (10 + 256))
@@ -56,7 +56,16 @@ void gf16_xor_arm64_mat_substitute(struct gf16_xor_arm64_mat* mat, unsigned k, u
 uint8x16_t gf16_xor_arm64_mat_overlaps(const struct gf16_xor_arm64_mat* mat, unsigned k);
 uint16_t gf16_xor_arm64_mat_odd(const struct gf16_xor_arm64_mat* mat);
 
-typedef void (*gf16_xor_arm64_emitter)(struct gf16_xor_arm64_code*, unsigned, unsigned, struct gf16_xor_arm64_mat*);
+struct gf16_xor_arm64_carry {
+	unsigned count;
+	unsigned reg[2];
+	uint16_t users[2];
+};
+
+typedef void (*gf16_xor_arm64_emitter)(
+	struct gf16_xor_arm64_code*, unsigned, unsigned, struct gf16_xor_arm64_mat*,
+	struct gf16_xor_arm64_carry*, const struct gf16_xor_arm64_mat*
+);
 void* gf16_xor_arm64_init(gf16_xor_arm64_emitter emit);
 
 #endif

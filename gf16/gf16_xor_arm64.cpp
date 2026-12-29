@@ -93,11 +93,15 @@ static size_t gf16_xor_arm64_compile(
 			gf16_xor_arm64_load(code, 0, i, i, i+1);
 		}
 	}
+	struct gf16_xor_arm64_mat masks[GF16_XOR_ARM64_INTERLEAVE];
+	for(unsigned i=0; i<count; i++)
+		masks[i] = gf16_xor_arm64_build_mat(deps, coeff[i]);
+	struct gf16_xor_arm64_carry carry;
+	memset(&carry, 0, sizeof(carry));
 	for(unsigned i=0; i<count; i++) {
 		unsigned base = 3 + (contiguous ? (i >> 2) : i);
 		unsigned lane = contiguous ? ((i & 3) * 16) : 0;
-		struct gf16_xor_arm64_mat mat = gf16_xor_arm64_build_mat(deps, coeff[i]);
-		deps->emit(code, base, lane, &mat);
+		deps->emit(code, base, lane, &masks[i], &carry, i+1 < count ? &masks[i+1] : NULL);
 		if(!contiguous || (i & 3) == 3 || i+1 == count)
 			gf16_xor_arm64_put(code, 0x91000000u | ((scale * GF16_XOR_ARM64_BLOCK_SIZE) << 10) | (base << 5) | base);
 	}
