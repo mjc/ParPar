@@ -62,6 +62,12 @@ uint8x16_t gf16_xor_arm64_mat_overlaps(const struct gf16_xor_arm64_mat* mat, uns
 	return vbicq_u8(vcombine_u8(vmovn_u16(lo), vmovn_u16(hi)), vceqq_u8(vld1q_u8(index), vdupq_n_u8((uint8_t)k)));
 }
 
+uint16_t gf16_xor_arm64_mat_odd(const struct gf16_xor_arm64_mat* mat) {
+	uint16_t parity = 0;
+	for(unsigned i=0; i<16; i++) parity ^= mat->col[i];
+	return parity;
+}
+
 static size_t gf16_xor_arm64_compile(
 	struct gf16_xor_arm64_code* code, const struct gf16_xor_arm64_deps* deps,
 	unsigned count, unsigned scale, const uint16_t* coeff, bool set

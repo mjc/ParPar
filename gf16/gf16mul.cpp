@@ -446,6 +446,7 @@ Galois16MethodInfo Galois16Mul::info(Galois16Methods _method) {
 		} break;
 		
 		case GF16_XOR_JIT_NEON:
+		case GF16_XOR_JIT_SHA3:
 			_info.alignment = 32;
 			_info.stride = 256;
 			_info.cksumSize = 16;
@@ -489,6 +490,7 @@ Galois16MethodInfo Galois16Mul::info(Galois16Methods _method) {
 			_info.idealChunkSize = 48*1024; // peak on Skylake-X
 		break;
 		case GF16_XOR_JIT_NEON:
+		case GF16_XOR_JIT_SHA3:
 		case GF16_LOOKUP:
 		case GF16_LOOKUP_SSE2:
 		case GF16_LOOKUP3:
@@ -1360,11 +1362,13 @@ void Galois16Mul::setupMethod(Galois16Methods _method) {
 #endif
 		} break;
 		
-		case GF16_XOR_JIT_NEON: {
+		case GF16_XOR_JIT_NEON:
+		case GF16_XOR_JIT_SHA3: {
 #ifdef GF16_ARM64_JIT
 			const GF16CpuCap caps(true);
-			METHOD_REQUIRES(1, gf16_available_neon && caps.hasNEON && arm64_jit_available())
-			scratch = gf16_xor_jit_init_neon();
+			METHOD_REQUIRES(1, gf16_available_neon && caps.hasNEON &&
+				(method != GF16_XOR_JIT_SHA3 || caps.hasSHA3) && arm64_jit_available())
+			scratch = method == GF16_XOR_JIT_SHA3 ? gf16_xor_jit_init_sha3() : gf16_xor_jit_init_neon();
 			METHOD_REQUIRES(1, scratch)
 			_mul_add = &gf16_xor_jit_muladd_arm64;
 			_blkmac_packed = &gf16_xor_jit_blkmac_packed_arm64;
@@ -1538,6 +1542,7 @@ void* Galois16Mul::mutScratch_alloc() const {
 			return gf16_xor_jit_init_mut_avx512();
 #ifdef GF16_ARM64_JIT
 		case GF16_XOR_JIT_NEON:
+		case GF16_XOR_JIT_SHA3:
 			return gf16_xor_jit_init_mut_arm64();
 #endif
 		default:
@@ -1553,6 +1558,7 @@ void Galois16Mul::mutScratch_free(void* mutScratch) const {
 		break;
 #ifdef GF16_ARM64_JIT
 		case GF16_XOR_JIT_NEON:
+		case GF16_XOR_JIT_SHA3:
 			gf16_xor_jit_uninit_arm64(mutScratch);
 		break;
 #endif
@@ -1741,6 +1747,7 @@ std::vector<Galois16Methods> Galois16Mul::availableMethods(bool checkCpuid) {
 #ifdef GF16_ARM64_JIT
 	if(gf16_available_neon && caps.hasNEON && (!checkCpuid || arm64_jit_available())) {
 		ret.push_back(GF16_XOR_JIT_NEON);
+		if(caps.hasSHA3) ret.push_back(GF16_XOR_JIT_SHA3);
 	}
 #endif
 	if(gf16_available_sve && caps.hasSVE)

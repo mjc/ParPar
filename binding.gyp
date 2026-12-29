@@ -825,7 +825,8 @@
       "type": "static_library",
       "defines": ["NDEBUG"],
       "sources": [
-        "gf16/gf16_clmul_sha3.cpp"
+        "gf16/gf16_clmul_sha3.cpp",
+        "gf16/gf16_xor_sha3.cpp"
       ],
       "cflags_cc": ["-Wno-unused-function", "-std=c++03"],
       "xcode_settings": {

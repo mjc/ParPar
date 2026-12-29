@@ -64,6 +64,7 @@ set(GF16_CPP_SOURCES
 	${GF16_DIR}/arm64_jit.cpp
 	${GF16_DIR}/gf16_xor_arm64.cpp
 	${GF16_DIR}/gf16_xor_neon.cpp
+	${GF16_DIR}/gf16_xor_sha3.cpp
 	${GF16_DIR}/gf16_xor_avx2.cpp
 	${GF16_DIR}/gf16_xor_avx512.cpp
 	${GF16_DIR}/gf16_xor_sse2.cpp
@@ -229,7 +230,7 @@ if(NOT MSVC OR CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
 		endif()
 		CHECK_CXX_COMPILER_FLAG("-march=armv8.2-a+sha3" COMPILER_SUPPORTS_SHA3)
 		if(COMPILER_SUPPORTS_SHA3)
-			set_source_files_properties(${GF16_DIR}/gf16_clmul_sha3.cpp PROPERTIES COMPILE_OPTIONS -march=armv8.2-a+sha3)
+			set_source_files_properties(${GF16_DIR}/gf16_clmul_sha3.cpp ${GF16_DIR}/gf16_xor_sha3.cpp PROPERTIES COMPILE_OPTIONS -march=armv8.2-a+sha3)
 		endif()
 		
 		CHECK_CXX_COMPILER_FLAG("-march=armv8-a+sve" COMPILER_SUPPORTS_SVE)

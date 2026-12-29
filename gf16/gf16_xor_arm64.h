@@ -54,6 +54,7 @@ struct gf16_xor_arm64_mat {
 
 void gf16_xor_arm64_mat_substitute(struct gf16_xor_arm64_mat* mat, unsigned k, unsigned j, unsigned m);
 uint8x16_t gf16_xor_arm64_mat_overlaps(const struct gf16_xor_arm64_mat* mat, unsigned k);
+uint16_t gf16_xor_arm64_mat_odd(const struct gf16_xor_arm64_mat* mat);
 
 typedef void (*gf16_xor_arm64_emitter)(struct gf16_xor_arm64_code*, unsigned, unsigned, struct gf16_xor_arm64_mat*);
 void* gf16_xor_arm64_init(gf16_xor_arm64_emitter emit);
