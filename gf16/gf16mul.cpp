@@ -543,7 +543,12 @@ Galois16MethodInfo Galois16Mul::info(Galois16Methods _method) {
 void Galois16Mul::setupMethod(Galois16Methods _method) {
 	Galois16Methods method = _method == GF16_AUTO ? default_method() : _method;
 	if(scratch) {
-		ALIGN_FREE(scratch);
+#ifdef GF16_ARM64_JIT
+		if(_info.id == GF16_XOR_JIT_NEON || _info.id == GF16_XOR_JIT_SHA3)
+			gf16_xor_jit_free_arm64(scratch);
+		else
+#endif
+			ALIGN_FREE(scratch);
 		scratch = NULL;
 	}
 	
@@ -1484,8 +1489,14 @@ Galois16Mul::Galois16Mul(Galois16Methods method) {
 }
 
 Galois16Mul::~Galois16Mul() {
-	if(scratch)
-		ALIGN_FREE(scratch);
+	if(scratch) {
+#ifdef GF16_ARM64_JIT
+		if(_info.id == GF16_XOR_JIT_NEON || _info.id == GF16_XOR_JIT_SHA3)
+			gf16_xor_jit_free_arm64(scratch);
+		else
+#endif
+			ALIGN_FREE(scratch);
+	}
 }
 
 #ifdef __cpp_rvalue_references
@@ -1543,7 +1554,7 @@ void* Galois16Mul::mutScratch_alloc() const {
 #ifdef GF16_ARM64_JIT
 		case GF16_XOR_JIT_NEON:
 		case GF16_XOR_JIT_SHA3:
-			return gf16_xor_jit_init_mut_arm64();
+			return gf16_xor_jit_init_mut_arm64(scratch);
 #endif
 		default:
 			return NULL;

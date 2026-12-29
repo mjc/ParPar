@@ -13,7 +13,7 @@
 // while workers are active (pages are committed on demand) and unmap when idle.
 static pthread_mutex_t arenaLock = PTHREAD_MUTEX_INITIALIZER;
 static uint8_t* arena;
-static arm64_jit_mem slots[64];
+static arm64_jit_mem slots[32];
 static unsigned activeSlots;
 
 arm64_jit_mem* arm64_jit_alloc() {
@@ -29,6 +29,7 @@ arm64_jit_mem* arm64_jit_alloc() {
 		mem = slots + i;
 		mem->len = arm64_jit_size;
 		mem->x = mem->w = arena + i*mem->len;
+		mem->concurrent = true;
 		activeSlots++;
 		break;
 	}
@@ -104,6 +105,7 @@ static bool map_pair(arm64_jit_mem* mem, int fd, size_t len) {
 		mem->w = (uint8_t*)w;
 		mem->x = x;
 		mem->len = len;
+		mem->concurrent = true;
 		return true;
 	}
 	if(w != MAP_FAILED) munmap(w, len);
@@ -145,6 +147,7 @@ arm64_jit_mem* arm64_jit_alloc() {
 	}
 	mem->x = mem->w = (uint8_t*)ptr;
 	mem->len = len;
+	mem->concurrent = false;
 	return mem;
 }
 

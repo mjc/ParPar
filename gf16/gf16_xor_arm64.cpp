@@ -2,18 +2,70 @@
 #ifdef GF16_ARM64_JIT
 #include "gf16_xor.h"
 
+// Keep two 8 MiB banks live across rollover and a third ready to reclaim
+// once no worker is pinned to the generation it held. An 8 MiB bank holds
+// about 1800 typical 12-input NEON kernels without mid-pass self-eviction.
+#define GF16_XOR_ARM64_BANKS 3
+#define GF16_XOR_ARM64_BANK_BYTES (arm64_jit_size / GF16_XOR_ARM64_BANKS)
+#define GF16_XOR_ARM64_CACHE_SLOTS 4096
+#define GF16_XOR_ARM64_MAX_WORKERS 64
+
+struct gf16_xor_arm64_entry {
+	uint32_t offset; // 0 = empty, else byte offset in mem + 1
+	uint8_t count, scale;
+	bool set;
+	uint16_t coeff[GF16_XOR_ARM64_INTERLEAVE];
+};
+
+struct gf16_xor_arm64_bank {
+	unsigned used, entries;
+	struct gf16_xor_arm64_entry table[GF16_XOR_ARM64_CACHE_SLOTS];
+};
+
+struct gf16_xor_arm64_pin {
+	uint64_t gen; // 0 = idle, else pinned bankGen (reads gen and gen - 1)
+	uint8_t inUse;
+	uint8_t pad[119]; // separate cache lines on 64 B and 128 B CPUs
+};
+
 struct gf16_xor_arm64_deps {
+	struct gf16_xor_arm64_pin pins[GF16_XOR_ARM64_MAX_WORKERS];
 	gf16_xor_arm64_emitter emit;
 	struct gf16_xor_arm64_mat nibble[4][16];
+	struct arm64_jit_mem* mem;
+	uint64_t bankGen; // monotonic >= 3; live banks are bankGen%3 and (bankGen-1)%3
+	uint8_t disabled;
+	uint8_t padMeta[128]; // keep read-mostly metadata off lock/pubGen line
+	uint8_t lock;
+	uint64_t pubGen;  // bumped with RELEASE after every arm64_jit_publish
+	uint8_t padLock[128];
+	struct gf16_xor_arm64_bank bank[GF16_XOR_ARM64_BANKS];
 };
+
+struct gf16_xor_arm64_worker {
+	struct gf16_xor_arm64_deps* owner;
+	unsigned slot;
+	uint64_t seenPubGen;
+};
+
+static inline void gf16_xor_arm64_lock(uint8_t* lock) {
+	while(__atomic_test_and_set(lock, __ATOMIC_ACQUIRE))
+		__asm__ __volatile__("yield" ::: "memory");
+}
+
+static inline void gf16_xor_arm64_unlock(uint8_t* lock) {
+	__atomic_clear(lock, __ATOMIC_RELEASE);
+}
 
 void* gf16_xor_arm64_init(gf16_xor_arm64_emitter emit) {
 	void* ptr = NULL;
-	ALIGN_ALLOC(ptr, sizeof(struct gf16_xor_arm64_deps), 16);
+	ALIGN_ALLOC(ptr, sizeof(struct gf16_xor_arm64_deps), 128);
 	if(!ptr) return NULL;
 	struct gf16_xor_arm64_deps* deps = (struct gf16_xor_arm64_deps*)ptr;
 	memset(deps, 0, sizeof(*deps));
 	deps->emit = emit;
+	deps->mem = arm64_jit_alloc();
+	deps->bankGen = GF16_XOR_ARM64_BANKS;
 	// Plane zero is the most significant bit, in both input and output.
 	for(unsigned n=0; n<4; n++) for(unsigned v=1; v<16; v++) {
 		struct gf16_xor_arm64_mat* mat = &deps->nibble[n][v];
@@ -27,6 +79,13 @@ void* gf16_xor_arm64_init(gf16_xor_arm64_emitter emit) {
 		}
 	}
 	return deps;
+}
+
+void gf16_xor_jit_free_arm64(void* scratch) {
+	struct gf16_xor_arm64_deps* deps = (struct gf16_xor_arm64_deps*)scratch;
+	if(!deps) return;
+	arm64_jit_free(deps->mem);
+	ALIGN_FREE(deps);
 }
 
 static struct gf16_xor_arm64_mat gf16_xor_arm64_build_mat(const struct gf16_xor_arm64_deps* deps, uint16_t coeff) {
@@ -117,95 +176,150 @@ static size_t gf16_xor_arm64_compile(
 	return code->overflow ? 0 : code->size * sizeof(uint32_t);
 }
 
-// Keep the preceding bank alive while filling the next one. An 8 MiB
-// bank holds about 1800 typical 12-input NEON kernels without mid-pass
-// self-eviction. Allow up to 3072 entries for smaller kernels, leaving
-// a quarter of the probe table free.
-#define GF16_XOR_ARM64_BANK_BYTES (arm64_jit_size / 2)
-#define GF16_XOR_ARM64_CACHE_SLOTS 4096
-
-struct gf16_xor_arm64_entry {
-	uint32_t offset;
-	uint8_t count, scale;
-	bool set;
-	uint16_t coeff[GF16_XOR_ARM64_INTERLEAVE];
-};
-
-struct gf16_xor_arm64_bank {
-	unsigned used, entries;
-	struct gf16_xor_arm64_entry table[GF16_XOR_ARM64_CACHE_SLOTS];
-};
-
-struct gf16_xor_arm64_cache {
-	struct arm64_jit_mem* mem;
-	unsigned current;
-	struct gf16_xor_arm64_bank bank[2];
-};
-
 static struct gf16_xor_arm64_entry* gf16_xor_arm64_bank_find(
 	struct gf16_xor_arm64_bank* bank, unsigned hash,
-	unsigned count, unsigned scale, bool set, const uint16_t* coeff
+	unsigned count, unsigned scale, bool set, const uint16_t* coeff,
+	uint32_t* outOffset
 ) {
-	struct gf16_xor_arm64_entry* e = bank->table + (hash & (GF16_XOR_ARM64_CACHE_SLOTS - 1));
-	while(e->count) {
+	for(;;) {
+		struct gf16_xor_arm64_entry* e = bank->table + (hash & (GF16_XOR_ARM64_CACHE_SLOTS - 1));
+		uint32_t off = __atomic_load_n(&e->offset, __ATOMIC_ACQUIRE);
+		if(!off) {
+			*outOffset = 0;
+			return e;
+		}
 		if(e->count == count && e->scale == scale && e->set == set &&
-			!memcmp(e->coeff, coeff, count * sizeof(*coeff)))
-			break;
-		e = bank->table + (++hash & (GF16_XOR_ARM64_CACHE_SLOTS - 1));
+			!memcmp(e->coeff, coeff, count * sizeof(*coeff))) {
+			*outOffset = off;
+			return e;
+		}
+		hash++;
 	}
-	return e;
 }
 
-static void* gf16_xor_arm64_generate(
-	struct gf16_xor_arm64_cache* cache, const struct gf16_xor_arm64_deps* deps,
+static uint32_t gf16_xor_arm64_generate(
+	struct gf16_xor_arm64_deps* deps, struct arm64_jit_mem* mem,
 	unsigned count, unsigned scale, const uint16_t* coeff, bool set,
 	unsigned hash, struct gf16_xor_arm64_entry* entry
 ) {
 	struct gf16_xor_arm64_code code;
 	size_t bytes = gf16_xor_arm64_compile(&code, deps, count, scale, coeff, set);
-	if(!bytes) return NULL;
-	struct gf16_xor_arm64_bank* bank = cache->bank + cache->current;
+	if(!bytes) return 0;
+
+	uint64_t g = deps->bankGen;
+	unsigned curIdx = (unsigned)(g % GF16_XOR_ARM64_BANKS);
+	struct gf16_xor_arm64_bank* bank = &deps->bank[curIdx];
+	bool rolled = false;
 	if(bank->used + bytes > GF16_XOR_ARM64_BANK_BYTES || bank->entries == GF16_XOR_ARM64_CACHE_SLOTS * 3 / 4) {
-		cache->current ^= 1;
-		bank = cache->bank + cache->current;
+		// Reclaim bank (g + 1) % 3, which held generation g - 2.
+		// Any worker with pin >= g only accesses g and g - 1, never g - 2.
+		if(mem->concurrent) {
+			__atomic_thread_fence(__ATOMIC_SEQ_CST);
+			for(unsigned i=0; i<GF16_XOR_ARM64_MAX_WORKERS; i++) {
+				for(;;) {
+					uint64_t p = __atomic_load_n(&deps->pins[i].gen, __ATOMIC_ACQUIRE);
+					if(!p || p >= g) break;
+					__asm__ __volatile__("yield" ::: "memory");
+				}
+			}
+		}
+		curIdx = (unsigned)((g + 1) % GF16_XOR_ARM64_BANKS);
+		bank = &deps->bank[curIdx];
 		memset(bank, 0, sizeof(*bank));
 		entry = bank->table + (hash & (GF16_XOR_ARM64_CACHE_SLOTS - 1));
+		rolled = true;
 	}
-	unsigned offset = (unsigned)(cache->current * GF16_XOR_ARM64_BANK_BYTES + bank->used);
-	if(!arm64_jit_publish(cache->mem, offset, code.words, bytes)) {
+
+	unsigned offset = (unsigned)(curIdx * GF16_XOR_ARM64_BANK_BYTES + bank->used);
+	if(!arm64_jit_publish(mem, offset, code.words, bytes)) {
 		// A failed RX transition may leave even old entries non-executable.
-		arm64_jit_free(cache->mem);
-		cache->mem = NULL;
-		return NULL;
+		__atomic_store_n(&deps->disabled, (uint8_t)1, __ATOMIC_RELEASE);
+		return 0;
 	}
-	entry->offset = offset;
 	entry->count = (uint8_t)count;
 	entry->scale = (uint8_t)scale;
 	entry->set = set;
 	memcpy(entry->coeff, coeff, count * sizeof(*coeff));
 	bank->entries++;
 	bank->used += (unsigned)((bytes + 63) & ~(size_t)63);
-	return (uint8_t*)cache->mem->x + offset;
+	__atomic_store_n(&deps->pubGen, deps->pubGen + 1, __ATOMIC_RELEASE);
+	__atomic_store_n(&entry->offset, (uint32_t)(offset + 1), __ATOMIC_RELEASE);
+	if(rolled)
+		__atomic_store_n(&deps->bankGen, g + 1, __ATOMIC_SEQ_CST);
+	return (uint32_t)(offset + 1);
 }
 
 static void gf16_xor_arm64_run(
 	const void* scratch, void* mut, void* dst, const void* const* src, size_t len,
 	unsigned count, unsigned scale, const uint16_t* coeff, bool set
 ) {
-	const struct gf16_xor_arm64_deps* deps = (const struct gf16_xor_arm64_deps*)scratch;
-	struct gf16_xor_arm64_cache* cache = (struct gf16_xor_arm64_cache*)mut;
+	struct gf16_xor_arm64_deps* deps = const_cast<struct gf16_xor_arm64_deps*>(
+		static_cast<const struct gf16_xor_arm64_deps*>(scratch)
+	);
+	struct gf16_xor_arm64_worker* worker = (struct gf16_xor_arm64_worker*)mut;
 	if(!len) return;
-	if(cache && cache->mem && cache->mem->x) {
+
+	struct arm64_jit_mem* mem = deps->mem;
+	if(mem && mem->x && !__atomic_load_n(&deps->disabled, __ATOMIC_ACQUIRE) && worker && worker->owner == deps) {
 		unsigned hash = (count * 16 + scale) * 2 + set;
 		for(unsigned i=0; i<count; i++) hash = (hash ^ coeff[i]) * 16777619u;
 		hash ^= hash >> 16;
-		struct gf16_xor_arm64_entry* entry = gf16_xor_arm64_bank_find(&cache->bank[cache->current], hash, count, scale, set, coeff);
-		struct gf16_xor_arm64_entry* hit = entry->count ? entry :
-			gf16_xor_arm64_bank_find(&cache->bank[cache->current ^ 1], hash, count, scale, set, coeff);
-		void* fn = hit->count ? (uint8_t*)cache->mem->x + hit->offset :
-			gf16_xor_arm64_generate(cache, deps, count, scale, coeff, set, hash, entry);
-		if(fn) {
-			arm64_jit_call(fn, dst, src, len);
+
+		uint64_t* pin = &deps->pins[worker->slot].gen;
+		uint32_t off = 0;
+		bool heldLock = false;
+
+		if(mem->concurrent) {
+			uint64_t g;
+			for(;;) {
+				g = __atomic_load_n(&deps->bankGen, __ATOMIC_RELAXED);
+				__atomic_store_n(pin, g, __ATOMIC_SEQ_CST);
+				if(__atomic_load_n(&deps->bankGen, __ATOMIC_SEQ_CST) == g) break;
+			}
+			gf16_xor_arm64_bank_find(&deps->bank[g % GF16_XOR_ARM64_BANKS], hash, count, scale, set, coeff, &off);
+			if(!off)
+				gf16_xor_arm64_bank_find(&deps->bank[(g - 1) % GF16_XOR_ARM64_BANKS], hash, count, scale, set, coeff, &off);
+			if(!off)
+				__atomic_store_n(pin, (uint64_t)0, __ATOMIC_RELEASE);
+		}
+
+		if(!off) {
+			gf16_xor_arm64_lock(&deps->lock);
+			heldLock = true;
+			if(!__atomic_load_n(&deps->disabled, __ATOMIC_RELAXED)) {
+				uint64_t g = deps->bankGen;
+				struct gf16_xor_arm64_entry* entry = gf16_xor_arm64_bank_find(
+					&deps->bank[g % GF16_XOR_ARM64_BANKS], hash, count, scale, set, coeff, &off);
+				if(!off)
+					gf16_xor_arm64_bank_find(
+						&deps->bank[(g - 1) % GF16_XOR_ARM64_BANKS], hash, count, scale, set, coeff, &off);
+				if(!off) {
+					off = gf16_xor_arm64_generate(deps, mem, count, scale, coeff, set, hash, entry);
+					g = deps->bankGen;
+				}
+				if(off && mem->concurrent) {
+					__atomic_store_n(pin, g, __ATOMIC_SEQ_CST);
+					gf16_xor_arm64_unlock(&deps->lock);
+					heldLock = false;
+				}
+			}
+			if(!off) {
+				gf16_xor_arm64_unlock(&deps->lock);
+				heldLock = false;
+			}
+		}
+
+		if(off) {
+			uint64_t pg = __atomic_load_n(&deps->pubGen, __ATOMIC_ACQUIRE);
+			if(worker->seenPubGen != pg) {
+				arm64_jit_isb();
+				worker->seenPubGen = pg;
+			}
+			arm64_jit_call((uint8_t*)mem->x + (off - 1), dst, src, len);
+			if(heldLock)
+				gf16_xor_arm64_unlock(&deps->lock);
+			else
+				__atomic_store_n(pin, (uint64_t)0, __ATOMIC_RELEASE);
 			return;
 		}
 	}
@@ -229,17 +343,42 @@ static void gf16_xor_arm64_run(
 	}
 }
 
-void* gf16_xor_jit_init_mut_arm64() {
-	struct gf16_xor_arm64_cache* cache = (struct gf16_xor_arm64_cache*)calloc(1, sizeof(struct gf16_xor_arm64_cache));
-	if(cache) cache->mem = arm64_jit_alloc();
-	return cache;
+void* gf16_xor_jit_init_mut_arm64(void* scratch) {
+	struct gf16_xor_arm64_deps* deps = (struct gf16_xor_arm64_deps*)scratch;
+	if(!deps) return NULL;
+	struct gf16_xor_arm64_worker* worker = (struct gf16_xor_arm64_worker*)calloc(1, sizeof(*worker));
+	if(!worker) return NULL;
+	gf16_xor_arm64_lock(&deps->lock);
+	unsigned slot = GF16_XOR_ARM64_MAX_WORKERS;
+	for(unsigned i=0; i<GF16_XOR_ARM64_MAX_WORKERS; i++) {
+		if(!deps->pins[i].inUse) {
+			deps->pins[i].inUse = 1;
+			__atomic_store_n(&deps->pins[i].gen, (uint64_t)0, __ATOMIC_RELEASE);
+			slot = i;
+			break;
+		}
+	}
+	gf16_xor_arm64_unlock(&deps->lock);
+	if(slot == GF16_XOR_ARM64_MAX_WORKERS) {
+		free(worker);
+		return NULL;
+	}
+	worker->owner = deps;
+	worker->slot = slot;
+	return worker;
 }
 
-void gf16_xor_jit_uninit_arm64(void* scratch) {
-	struct gf16_xor_arm64_cache* cache = (struct gf16_xor_arm64_cache*)scratch;
-	if(!cache) return;
-	arm64_jit_free(cache->mem);
-	free(cache);
+void gf16_xor_jit_uninit_arm64(void* mut) {
+	struct gf16_xor_arm64_worker* worker = (struct gf16_xor_arm64_worker*)mut;
+	if(!worker) return;
+	struct gf16_xor_arm64_deps* deps = worker->owner;
+	if(deps) {
+		gf16_xor_arm64_lock(&deps->lock);
+		__atomic_store_n(&deps->pins[worker->slot].gen, (uint64_t)0, __ATOMIC_RELEASE);
+		deps->pins[worker->slot].inUse = 0;
+		gf16_xor_arm64_unlock(&deps->lock);
+	}
+	free(worker);
 }
 
 void gf16_xor_jit_muladd_arm64(const void* scratch, void* dst, const void* src, size_t len, uint16_t coeff, void* mut) {

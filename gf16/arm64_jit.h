@@ -19,14 +19,19 @@ struct arm64_jit_mem {
 	uint8_t* w;
 	void* x;
 	size_t len;
+	bool concurrent;
 };
 
-static const size_t arm64_jit_size = 16*1024*1024;
+static const size_t arm64_jit_size = 24*1024*1024;
 
 arm64_jit_mem* arm64_jit_alloc();
 void arm64_jit_free(arm64_jit_mem* mem);
 bool arm64_jit_publish(arm64_jit_mem* mem, size_t offset, const void* src, size_t len);
 bool arm64_jit_probe();
+
+static inline void arm64_jit_isb() {
+	__asm__ __volatile__("isb" ::: "memory");
+}
 
 // JIT entries have no Clang UBSan function type prefix at entry - 8.
 #ifdef __clang__

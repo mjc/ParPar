@@ -69,7 +69,8 @@ uint16_t gf16_xor64_replace_word(void* data, size_t index, uint16_t newValue);
 // AArch64 XOR-JIT
 void* gf16_xor_jit_init_neon();
 void* gf16_xor_jit_init_sha3();
-void* gf16_xor_jit_init_mut_arm64();
+void gf16_xor_jit_free_arm64(void* scratch);
+void* gf16_xor_jit_init_mut_arm64(void* scratch);
 void gf16_xor_jit_uninit_arm64(void* scratch);
 void gf16_xor_prepare_packed_cksum_arm64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t srcLen, size_t sliceLen, unsigned inputPackSize, unsigned inputNum, size_t chunkLen);
 void gf16_xor_prepare_partial_packsum_arm64(void *HEDLEY_RESTRICT dst, const void *HEDLEY_RESTRICT src, size_t srcLen, size_t sliceLen, unsigned inputPackSize, unsigned inputNum, size_t chunkLen, size_t partOffset, size_t partLen);
