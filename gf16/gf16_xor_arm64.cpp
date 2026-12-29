@@ -82,28 +82,96 @@ static size_t gf16_xor_arm64_compile(
 	return code->overflow ? 0 : code->size * sizeof(uint32_t);
 }
 
-struct gf16_xor_arm64_mut {
-	struct arm64_jit_mem* mem;
+// Keep the preceding bank alive while filling the next one. An 8 MiB
+// bank holds about 1800 typical 12-input NEON kernels without mid-pass
+// self-eviction. Allow up to 3072 entries for smaller kernels, leaving
+// a quarter of the probe table free.
+#define GF16_XOR_ARM64_BANK_BYTES (arm64_jit_size / 2)
+#define GF16_XOR_ARM64_CACHE_SLOTS 4096
+
+struct gf16_xor_arm64_entry {
+	uint32_t offset;
+	uint8_t count, scale;
+	bool set;
+	uint16_t coeff[GF16_XOR_ARM64_INTERLEAVE];
 };
+
+struct gf16_xor_arm64_bank {
+	unsigned used, entries;
+	struct gf16_xor_arm64_entry table[GF16_XOR_ARM64_CACHE_SLOTS];
+};
+
+struct gf16_xor_arm64_cache {
+	struct arm64_jit_mem* mem;
+	unsigned current;
+	struct gf16_xor_arm64_bank bank[2];
+};
+
+static struct gf16_xor_arm64_entry* gf16_xor_arm64_bank_find(
+	struct gf16_xor_arm64_bank* bank, unsigned hash,
+	unsigned count, unsigned scale, bool set, const uint16_t* coeff
+) {
+	struct gf16_xor_arm64_entry* e = bank->table + (hash & (GF16_XOR_ARM64_CACHE_SLOTS - 1));
+	while(e->count) {
+		if(e->count == count && e->scale == scale && e->set == set &&
+			!memcmp(e->coeff, coeff, count * sizeof(*coeff)))
+			break;
+		e = bank->table + (++hash & (GF16_XOR_ARM64_CACHE_SLOTS - 1));
+	}
+	return e;
+}
+
+static void* gf16_xor_arm64_generate(
+	struct gf16_xor_arm64_cache* cache, const struct gf16_xor_arm64_deps* deps,
+	unsigned count, unsigned scale, const uint16_t* coeff, bool set,
+	unsigned hash, struct gf16_xor_arm64_entry* entry
+) {
+	struct gf16_xor_arm64_code code;
+	size_t bytes = gf16_xor_arm64_compile(&code, deps, count, scale, coeff, set);
+	if(!bytes) return NULL;
+	struct gf16_xor_arm64_bank* bank = cache->bank + cache->current;
+	if(bank->used + bytes > GF16_XOR_ARM64_BANK_BYTES || bank->entries == GF16_XOR_ARM64_CACHE_SLOTS * 3 / 4) {
+		cache->current ^= 1;
+		bank = cache->bank + cache->current;
+		memset(bank, 0, sizeof(*bank));
+		entry = bank->table + (hash & (GF16_XOR_ARM64_CACHE_SLOTS - 1));
+	}
+	unsigned offset = (unsigned)(cache->current * GF16_XOR_ARM64_BANK_BYTES + bank->used);
+	if(!arm64_jit_publish(cache->mem, offset, code.words, bytes)) {
+		// A failed RX transition may leave even old entries non-executable.
+		arm64_jit_free(cache->mem);
+		cache->mem = NULL;
+		return NULL;
+	}
+	entry->offset = offset;
+	entry->count = (uint8_t)count;
+	entry->scale = (uint8_t)scale;
+	entry->set = set;
+	memcpy(entry->coeff, coeff, count * sizeof(*coeff));
+	bank->entries++;
+	bank->used += (unsigned)((bytes + 63) & ~(size_t)63);
+	return (uint8_t*)cache->mem->x + offset;
+}
 
 static void gf16_xor_arm64_run(
 	const void* scratch, void* mut, void* dst, const void* const* src, size_t len,
 	unsigned count, unsigned scale, const uint16_t* coeff, bool set
 ) {
 	const struct gf16_xor_arm64_deps* deps = (const struct gf16_xor_arm64_deps*)scratch;
-	struct gf16_xor_arm64_mut* state = (struct gf16_xor_arm64_mut*)mut;
+	struct gf16_xor_arm64_cache* cache = (struct gf16_xor_arm64_cache*)mut;
 	if(!len) return;
-	if(state && state->mem && state->mem->x) {
-		struct gf16_xor_arm64_code code;
-		size_t bytes = gf16_xor_arm64_compile(&code, deps, count, scale, coeff, set);
-		if(bytes) {
-			if(arm64_jit_publish(state->mem, 0, code.words, bytes)) {
-				arm64_jit_call(state->mem->x, dst, src, len);
-				return;
-			}
-			// A failed RX transition may leave the mapping non-executable.
-			arm64_jit_free(state->mem);
-			state->mem = NULL;
+	if(cache && cache->mem && cache->mem->x) {
+		unsigned hash = (count * 16 + scale) * 2 + set;
+		for(unsigned i=0; i<count; i++) hash = (hash ^ coeff[i]) * 16777619u;
+		hash ^= hash >> 16;
+		struct gf16_xor_arm64_entry* entry = gf16_xor_arm64_bank_find(&cache->bank[cache->current], hash, count, scale, set, coeff);
+		struct gf16_xor_arm64_entry* hit = entry->count ? entry :
+			gf16_xor_arm64_bank_find(&cache->bank[cache->current ^ 1], hash, count, scale, set, coeff);
+		void* fn = hit->count ? (uint8_t*)cache->mem->x + hit->offset :
+			gf16_xor_arm64_generate(cache, deps, count, scale, coeff, set, hash, entry);
+		if(fn) {
+			arm64_jit_call(fn, dst, src, len);
+			return;
 		}
 	}
 
@@ -127,16 +195,16 @@ static void gf16_xor_arm64_run(
 }
 
 void* gf16_xor_jit_init_mut_arm64() {
-	struct gf16_xor_arm64_mut* state = (struct gf16_xor_arm64_mut*)calloc(1, sizeof(struct gf16_xor_arm64_mut));
-	if(state) state->mem = arm64_jit_alloc();
-	return state;
+	struct gf16_xor_arm64_cache* cache = (struct gf16_xor_arm64_cache*)calloc(1, sizeof(struct gf16_xor_arm64_cache));
+	if(cache) cache->mem = arm64_jit_alloc();
+	return cache;
 }
 
 void gf16_xor_jit_uninit_arm64(void* scratch) {
-	struct gf16_xor_arm64_mut* state = (struct gf16_xor_arm64_mut*)scratch;
-	if(!state) return;
-	arm64_jit_free(state->mem);
-	free(state);
+	struct gf16_xor_arm64_cache* cache = (struct gf16_xor_arm64_cache*)scratch;
+	if(!cache) return;
+	arm64_jit_free(cache->mem);
+	free(cache);
 }
 
 void gf16_xor_jit_muladd_arm64(const void* scratch, void* dst, const void* src, size_t len, uint16_t coeff, void* mut) {

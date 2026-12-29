@@ -21,7 +21,7 @@ struct arm64_jit_mem {
 	size_t len;
 };
 
-static const size_t arm64_jit_size = 64*1024;
+static const size_t arm64_jit_size = 16*1024*1024;
 
 arm64_jit_mem* arm64_jit_alloc();
 void arm64_jit_free(arm64_jit_mem* mem);
