@@ -19,8 +19,10 @@ void* gf16_xor_arm64_init(gf16_xor_arm64_emitter emit) {
 		struct gf16_xor_arm64_mat* mat = &deps->nibble[n][v];
 		uint16_t coeff = (uint16_t)(v << (n*4));
 		for(int j=15; j>=0; j--) {
-			for(unsigned i=0; i<16; i++) if(coeff & (0x8000u >> i))
+			for(unsigned i=0; i<16; i++) if(coeff & (0x8000u >> i)) {
 				mat->row[i] |= (uint16_t)(1u << j);
+				mat->col[j] |= (uint16_t)(1u << i);
+			}
 			coeff = GF16_MULTBY_TWO(coeff);
 		}
 	}
@@ -31,10 +33,33 @@ static struct gf16_xor_arm64_mat gf16_xor_arm64_build_mat(const struct gf16_xor_
 	struct gf16_xor_arm64_mat result = deps->nibble[0][coeff & 15];
 	for(unsigned n=1; n<4; n++) {
 		const struct gf16_xor_arm64_mat* other = &deps->nibble[n][(coeff >> (n*4)) & 15];
-		for(unsigned i=0; i<16; i++)
+		for(unsigned i=0; i<16; i++) {
 			result.row[i] ^= other->row[i];
+			result.col[i] ^= other->col[i];
+		}
 	}
 	return result;
+}
+
+void gf16_xor_arm64_mat_substitute(struct gf16_xor_arm64_mat* mat, unsigned k, unsigned j, unsigned m) {
+	uint16_t users = mat->col[k];
+	mat->col[j] ^= users;
+	if(m < 16) mat->col[m] ^= users;
+	uint16_t mask = (uint16_t)((1u << j) | (m < 16 ? (1u << m) : 0u));
+	while(users)
+		mat->row[gf16_xor_arm64_take_bit(&users)] ^= mask;
+}
+
+static HEDLEY_ALWAYS_INLINE uint16x8_t gf16_xor_arm64_popcount16(uint16x8_t v) {
+	return vpaddlq_u8(vcntq_u8(vreinterpretq_u8_u16(v)));
+}
+
+uint8x16_t gf16_xor_arm64_mat_overlaps(const struct gf16_xor_arm64_mat* mat, unsigned k) {
+	uint16x8_t users = vdupq_n_u16(mat->col[k]);
+	uint16x8_t lo = gf16_xor_arm64_popcount16(vandq_u16(users, vld1q_u16(mat->col)));
+	uint16x8_t hi = gf16_xor_arm64_popcount16(vandq_u16(users, vld1q_u16(mat->col + 8)));
+	static const uint8_t index[16] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+	return vbicq_u8(vcombine_u8(vmovn_u16(lo), vmovn_u16(hi)), vceqq_u8(vld1q_u8(index), vdupq_n_u8((uint8_t)k)));
 }
 
 static size_t gf16_xor_arm64_compile(

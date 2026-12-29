@@ -46,9 +46,14 @@ static HEDLEY_ALWAYS_INLINE unsigned gf16_xor_arm64_take_bit(uint16_t* bits) {
 	return bit;
 }
 
+// Bit i of col[j] says that accumulator i needs source plane j.
+// Replacing register k by k XOR j toggles j in every row using k.
 struct gf16_xor_arm64_mat {
-	uint16_t row[16];
+	uint16_t row[16], col[16];
 };
+
+void gf16_xor_arm64_mat_substitute(struct gf16_xor_arm64_mat* mat, unsigned k, unsigned j, unsigned m);
+uint8x16_t gf16_xor_arm64_mat_overlaps(const struct gf16_xor_arm64_mat* mat, unsigned k);
 
 typedef void (*gf16_xor_arm64_emitter)(struct gf16_xor_arm64_code*, unsigned, unsigned, struct gf16_xor_arm64_mat*);
 void* gf16_xor_arm64_init(gf16_xor_arm64_emitter emit);
