@@ -23,7 +23,11 @@ struct Galois16RecMatrixComputeState {
 	std::vector<Galois16RecMatrixWorker> workers;
 	unsigned pfFactor;
 	
-	Galois16RecMatrixComputeState(Galois16Methods method) : gf(method) {}
+	Galois16RecMatrixComputeState(Galois16Methods method) : gf(method), gfScratch(gf.mutScratch_alloc()) {}
+	~Galois16RecMatrixComputeState() {
+		if(gfScratch)
+			gf.mutScratch_free(gfScratch);
+	}
 };
 
 class Galois16RecMatrixWorker {
@@ -611,9 +615,7 @@ bool Galois16RecMatrix::Compute(const std::vector<bool>& inputValid, unsigned va
 			state.workers[i].thread.name = "gauss_worker";
 			state.workers[i].thread.setCallback(invert_worker, this);
 		}
-		state.gfScratch = state.workers[0].gfScratch;
-	} else
-		state.gfScratch = state.gf.mutScratch_alloc();
+	}
 	
 	// target L2 size - 512K seems to be a reasonable guess for now; TODO: improve this
 	// - targeting larger L2 (e.g. >1MB) seems to perform worse, so a fixed size might end up being better
@@ -629,8 +631,6 @@ bool Galois16RecMatrix::Compute(const std::vector<bool>& inputValid, unsigned va
 	
 	invert_loop: { // loop, in the unlikely case we hit the PAR2 un-invertability flaw; TODO: is there a faster way than just retrying?
 		if(numRec > recovery.size()) { // not enough recovery
-			if(_numThreads <= 1)
-				state.gf.mutScratch_free(state.gfScratch);
 			ALIGN_FREE(mat);
 			mat = nullptr;
 			return false;
@@ -680,8 +680,6 @@ bool Galois16RecMatrix::Compute(const std::vector<bool>& inputValid, unsigned va
 	// remove excess recovery
 	recovery.resize(numRec);
 	
-	if(_numThreads <= 1)
-		state.gf.mutScratch_free(state.gfScratch);
 	return true;
 }
 
