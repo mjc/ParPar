@@ -215,21 +215,6 @@ uint64_t gf16_xor_arm64_thread_token(void) {
 	return token;
 }
 
-static void gf16_xor_arm64_calc_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_ARM64_LANES]) {
-	for(int i=0; i<GF16_XOR_ARM64_LANES; i++)
-		masks[i] = 0;
-
-	uint16_t col = coefficient;
-	for(int inBit=0; inBit<16; inBit++) {
-		unsigned srcLane = 15 - inBit;
-		for(int outBit=0; outBit<16; outBit++) {
-			if(col & (1u << outBit))
-				masks[15 - outBit] |= (uint16_t)(1u << srcLane);
-		}
-		col = GF16_MULTBY_TWO(col);
-	}
-}
-
 static HEDLEY_ALWAYS_INLINE void gf16_xor_arm64_bit_transpose8x8_u8(uint8x16_t r[8]) {
 	const uint8x16_t m1 = vdupq_n_u8(0x55);
 	const uint8x16_t m2 = vdupq_n_u8(0x33);

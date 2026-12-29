@@ -90,6 +90,21 @@ void gf16_xor_arm64_jit_free_pool(void* page, void* writePage, size_t len);
 int gf16_xor_arm64_jit_copy(void* page, void* writePage, size_t pageLen, size_t offset, const void* src, size_t len);
 uint64_t gf16_xor_arm64_thread_token(void);
 
+static void gf16_xor_arm64_calc_masks(uint16_t coefficient, uint16_t masks[GF16_XOR_ARM64_LANES]) {
+	for(int i=0; i<GF16_XOR_ARM64_LANES; i++)
+		masks[i] = 0;
+
+	uint16_t col = coefficient;
+	for(int inBit=0; inBit<16; inBit++) {
+		unsigned srcLane = 15 - inBit;
+		for(int outBit=0; outBit<16; outBit++) {
+			if(col & (1u << outBit))
+				masks[15 - outBit] |= (uint16_t)(1u << srcLane);
+		}
+		col = GF16_MULTBY_TWO(col);
+	}
+}
+
 static HEDLEY_ALWAYS_INLINE void gf16_xor_arm64_build_masks_with_scratch(
 	const struct gf16_xor_arm64_scratch* scratch, uint16_t coefficient, uint16_t masks[GF16_XOR_ARM64_LANES]
 ) {
@@ -780,7 +795,8 @@ static void gf16_xor_arm64_emit_half_apply(
 		}
 	}
 
-	if(carryMax && hasSha3 && oddMask) {
+#if GF16_XOR_ARM64_USE_SHA3
+	if(carryMax && oddMask) {
 		uint16_t nextOddMask = 0;
 		if(nextHalfMasks) {
 			ALIGN_TO(16, uint16_t nextPop[GF16_XOR_ARM64_LANES]);
@@ -839,6 +855,10 @@ static void gf16_xor_arm64_emit_half_apply(
 		*carriedRegMaskOut = carriedRegMask;
 		*carryCountOut = carryCount;
 	}
+#else
+	UNUSED(carryMax); UNUSED(nextHalfMasks); UNUSED(carryDstMasks);
+	UNUSED(carriedRegMaskOut); UNUSED(carryRegsOut); UNUSED(carryCountOut);
+#endif
 	gf16_xor_arm64_emit_bfs_apply(code, rem, regMap, hasSha3);
 }
 
